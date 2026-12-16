@@ -149,7 +149,14 @@ describe('HealthController', () => {
     it('returns 200 without invoking any dependency indicators', async () => {
       const result = await controller.checkLive();
 
-      expect(result).toEqual({ status: 'ok' });
+      expect(result).toEqual({
+        status: 'ok',
+        deployment: {
+          imageDigest: null,
+          commitSha: null,
+          releaseId: null,
+        },
+      });
       expect(health.check).not.toHaveBeenCalled();
       expect(mockDbIndicator.pingCheck).not.toHaveBeenCalled();
       expect(mockRedisIndicator.isHealthy).not.toHaveBeenCalled();

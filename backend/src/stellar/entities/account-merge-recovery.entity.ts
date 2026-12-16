@@ -65,6 +65,7 @@ export class AccountMergeRecovery {
       'replacement_created',
       'trustline_established',
       'payment_retried',
+      'account_removed',
       'failed',
     ],
   })
@@ -73,6 +74,7 @@ export class AccountMergeRecovery {
     | 'replacement_created'
     | 'trustline_established'
     | 'payment_retried'
+    | 'account_removed'
     | 'failed';
 
   @Column({ type: 'varchar', length: 100, nullable: true })

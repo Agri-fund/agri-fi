@@ -8,7 +8,10 @@ import {
   HttpCode,
   HttpStatus,
   Req,
+  Param,
   HttpException,
+  BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -23,6 +26,7 @@ import { Throttle } from '@nestjs/throttler';
 import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
 import { StellarService } from './stellar.service';
+import { AuditService } from '../audit/audit.service';
 import { User } from '../auth/entities/user.entity';
 import {
   TransactionBuilder,
@@ -39,6 +43,7 @@ export class StellarController {
   constructor(
     private readonly stellarService: StellarService,
     private readonly configService: ConfigService,
+    @Optional() private readonly auditService?: AuditService,
   ) {
     const network = this.configService.get<string>(
       'STELLAR_NETWORK',
@@ -279,6 +284,48 @@ export class StellarController {
         HttpStatus.BAD_REQUEST,
       );
     }
+  }
+
+  @Get('transactions/:txHash/export')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @ApiOperation({
+    summary: 'Export a tamper-evident transaction artifact',
+  })
+  @ApiQuery({ name: 'reason', required: true, minLength: 3, maxLength: 500 })
+  @ApiResponse({ status: 200, description: 'Signed transaction artifact' })
+  @ApiResponse({ status: 400, description: 'Invalid hash or reason' })
+  @ApiResponse({ status: 403, description: 'Elevated role required' })
+  async exportTransaction(
+    @Param('txHash') txHash: string,
+    @Query('reason') reason: string,
+    @Req() req: Request,
+  ) {
+    const caller = req.user as User;
+    if (caller.role !== 'admin' && caller.role !== 'compliance_officer') {
+      throw new HttpException(
+        'Only elevated admin or compliance roles can export transaction artifacts',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+    if (!reason || reason.trim().length < 3) {
+      throw new BadRequestException(
+        'A reason of at least 3 characters is required.',
+      );
+    }
+
+    const artifact = await this.stellarService.getSignedTransactionExport(txHash);
+    await this.auditService?.logEvent({
+      action: 'transaction_export.download',
+      actorId: caller.id,
+      actorRole: caller.role,
+      route: 'GET /v1/stellar/transactions/:txHash/export',
+      resourceType: 'stellar_transaction',
+      resourceId: txHash,
+      requestDetails: { reason: reason.trim().slice(0, 500) },
+      statusCode: 200,
+    });
+    return artifact;
   }
 
   /**

@@ -884,10 +884,23 @@ export class StellarMonitorService
         recovery.status === 'replacement_created' &&
         recovery.replacementPublicKey
       ) {
-        // Verify trustline is established
-        const account = await this.server.loadAccount(
-          recovery.replacementPublicKey,
-        );
+        // Verify the replacement account still exists before scheduling trustline retries.
+        let account: any;
+        try {
+          account = await this.server.loadAccount(recovery.replacementPublicKey);
+        } catch (error: any) {
+          if (error?.response?.status === 404) {
+            recovery.status = 'account_removed';
+            recovery.lastErrorMessage = 'Replacement account no longer exists';
+            await this.mergeRecoveryRepo.save(recovery);
+            this.logger.warn(
+              { recoveryId: recovery.id, replacementPublicKey: recovery.replacementPublicKey },
+              'Account merge recovery stopped: replacement account was removed',
+            );
+            return;
+          }
+          throw error;
+        }
         const hasTrustline = account.balances.some(
           (b: any) =>
             b.asset_code === 'USDC' &&
@@ -910,6 +923,39 @@ export class StellarMonitorService
       }
     } catch (error: any) {
       recovery.lastErrorMessage = error.message;
+
+      const resultCodes =
+        error?.response?.data?.extras?.result_codes?.operations ??
+        error?.response?.data?.extras?.result_codes?.transaction ??
+        [];
+      const terminalCodes = new Set([
+        'tx_bad_auth',
+        'tx_bad_auth_extra',
+        'tx_bad_seq',
+        'tx_not_found',
+        'op_no_source_account',
+        'op_already_exists',
+        'op_malformed',
+      ]);
+      const terminalProviderError =
+        error?.response?.status === 404 ||
+        (Array.isArray(resultCodes)
+          ? resultCodes.some((code: string) => terminalCodes.has(code))
+          : terminalCodes.has(resultCodes));
+
+      if (terminalProviderError) {
+        recovery.status =
+          error?.response?.status === 404 ? 'account_removed' : 'failed';
+        await this.mergeRecoveryRepo.save(recovery);
+        if (recovery.status === 'failed') {
+          this.logger.warn(
+            { recoveryId: recovery.id, error: error.message },
+            'Account merge recovery stopped: terminal provider error',
+          );
+        }
+        return;
+      }
+
       recovery.paymentRetryAttempts++;
 
       if (recovery.paymentRetryAttempts >= 3) {
