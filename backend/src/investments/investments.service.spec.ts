@@ -7,6 +7,7 @@ import {
   ForbiddenException,
   BadRequestException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InvestmentsService } from './investments.service';
 import { Investment, InvestmentStatus } from './entities/investment.entity';
 import { TradeDeal } from '../trade-deals/entities/trade-deal.entity';
@@ -193,6 +194,10 @@ describe('InvestmentsService', () => {
               investorTier: 'standard',
             }),
           },
+        },
+        {
+          provide: ConfigService,
+          useValue: { get: jest.fn().mockReturnValue(undefined) },
         },
       ],
     }).compile();

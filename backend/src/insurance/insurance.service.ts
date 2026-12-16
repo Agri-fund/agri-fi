@@ -295,11 +295,11 @@ export class InsuranceService {
       );
       quote.status = 'issued';
       await this.quoteRepository.save(quote);
-    } catch (error) {
+    } catch (err) {
       await this.quoteRepository.update(quote.id, { status: 'offered' });
-      if (error instanceof ConflictException) throw error;
+      if (err instanceof ConflictException) throw err;
       this.logger.error(
-        { providerId: quote.providerId, quoteId },
+        { err, providerId: quote.providerId, quoteId },
         'Policy issuance failed',
       );
       throw new BadGatewayException(

@@ -7,6 +7,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { Investment, InvestmentStatus } from './entities/investment.entity';
@@ -75,7 +76,8 @@ export class InvestmentsService {
     private readonly ofacCheckService: OfacSanctionsCheckService,
     private readonly kycService: KycService,
     @Optional() private readonly emailSequenceService: EmailSequenceService,
-    @Optional() private readonly eventStore?: InvestmentEventStore,
+    @Optional() private readonly eventStore: InvestmentEventStore,
+    private readonly configService: ConfigService,
     @Optional() private readonly annualCapService?: AnnualCapService,
     @Optional() private readonly referralService?: ReferralService,
     @Optional() private readonly notificationsGateway?: NotificationsGateway,
@@ -83,7 +85,7 @@ export class InvestmentsService {
   ) {}
 
   private coolingOffHours(): number {
-    const configured = this.configService?.get<string>(
+    const configured = this.configService.get<string>(
       'INVESTMENT_COOLING_OFF_HOURS',
     );
     const parsed = configured !== undefined ? Number(configured) : NaN;
