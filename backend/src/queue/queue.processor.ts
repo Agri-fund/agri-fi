@@ -37,6 +37,7 @@ import { IdempotencyService } from './idempotency.service';
 import { ESCROW_ROUTING_KEYS } from '../escrow/escrow-consumer.registry';
 import { QueueAnalyticsService } from './queue-analytics.service';
 import { QueueBackpressureService } from './queue-backpressure.service';
+import { parseHorizonResult } from '../stellar/horizon-result';
 
 /**
  * Canonical ownership of RabbitMQ routing keys (see #959).
@@ -437,7 +438,7 @@ export class QueueProcessor implements OnApplicationShutdown {
     );
 
     let attempt = 0;
-    let lastError: Error | null = null;
+    let lastErrorCode = 'unknown';
 
     while (attempt < DEFAULT_QUEUE_MAX_RETRIES) {
       try {
@@ -497,16 +498,25 @@ export class QueueProcessor implements OnApplicationShutdown {
         return;
       } catch (error) {
         attempt++;
-        lastError = error;
+        const horizonResult = parseHorizonResult(error);
+        lastErrorCode =
+          horizonResult.operationCodes[0] ??
+          horizonResult.transactionCode ??
+          (horizonResult.httpStatus
+            ? `http_${horizonResult.httpStatus}`
+            : 'unknown');
         this.logger.warn(
           {
             investmentId: data.investmentId,
             attempt,
             maxRetries: DEFAULT_QUEUE_MAX_RETRIES,
-            error: error.message,
+            classification: horizonResult.classification,
+            errorCode: lastErrorCode,
           },
-          `investment.fund attempt ${attempt}/${DEFAULT_QUEUE_MAX_RETRIES} failed for ${data.investmentId}: ${error.message}`,
+          `investment.fund attempt ${attempt}/${DEFAULT_QUEUE_MAX_RETRIES} failed for ${data.investmentId}`,
         );
+
+        if (horizonResult.classification === 'terminal') break;
 
         if (attempt < DEFAULT_QUEUE_MAX_RETRIES) {
           await new Promise((r) =>
@@ -521,9 +531,9 @@ export class QueueProcessor implements OnApplicationShutdown {
       {
         investmentId: data.investmentId,
         maxRetries: DEFAULT_QUEUE_MAX_RETRIES,
-        error: lastError?.message,
+        errorCode: lastErrorCode,
       },
-      `investment.fund permanently failed for ${data.investmentId} after ${DEFAULT_QUEUE_MAX_RETRIES} attempts: ${lastError?.message}`,
+      `investment.fund permanently failed for ${data.investmentId} after ${attempt} attempts`,
     );
     await this.investmentRepo.update(data.investmentId, {
       status: 'failed' as any,

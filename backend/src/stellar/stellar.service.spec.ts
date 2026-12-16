@@ -3,7 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import { StellarService, InvestorShare } from './stellar.service';
 import { PinoLogger } from 'nestjs-pino';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { TransactionLog } from '../database/entities/transaction-log.entity';
+import {
+  TransactionLog,
+  TxStatus,
+} from '../database/entities/transaction-log.entity';
 import { KmsService } from '../kms/kms.service';
 import {
   BASE_FEE,
@@ -134,6 +137,50 @@ describe('StellarService', () => {
     expect(service).toBeInstanceOf(StellarService);
   });
 
+  it('stores a normalized failed submission without logging provider payloads', async () => {
+    const signer = Keypair.random();
+    const tx = new TransactionBuilder(new Account(signer.publicKey(), '1'), {
+      fee: BASE_FEE,
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(
+        Operation.payment({
+          destination: Keypair.random().publicKey(),
+          asset: Asset.native(),
+          amount: '1',
+        }),
+      )
+      .setTimeout(30)
+      .build();
+    const rawProviderSecret = 'provider-payload-secret';
+    mockServer.submitTransaction.mockRejectedValue({
+      response: {
+        status: 400,
+        data: {
+          secret: rawProviderSecret,
+          extras: {
+            result_codes: {
+              transaction: 'tx_failed',
+              operations: ['op_no_trust'],
+            },
+          },
+        },
+      },
+    });
+
+    await expect(service.submitTransaction(tx.toXDR())).rejects.toBeDefined();
+
+    expect(txLogRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: TxStatus.FAILED,
+        errorCode: 'op_no_trust',
+      }),
+    );
+    expect(JSON.stringify(mockLogger.warn.mock.calls)).not.toContain(
+      rawProviderSecret,
+    );
+  });
+
   it('caches a wallet balance for 30 seconds', async () => {
     mockServer.loadAccount.mockResolvedValue({
       balances: [{ asset_type: 'native', balance: '42.5' }],
@@ -187,14 +234,16 @@ describe('StellarService', () => {
 
     Object.defineProperty((service as any).horizonClient, 'activeServer', {
       get: () => ({
-        loadAccount: jest.fn().mockResolvedValue(
-          new Account(source.publicKey(), '2'),
-        ),
+        loadAccount: jest
+          .fn()
+          .mockResolvedValue(new Account(source.publicKey(), '2')),
       }),
       configurable: true,
     });
 
-    const rebuiltTx = await (service as any).rebuildWithFreshTimebounds(originalTx);
+    const rebuiltTx = await (service as any).rebuildWithFreshTimebounds(
+      originalTx,
+    );
 
     expect(rebuiltTx.timeBounds).toBeDefined();
     expect(Number(rebuiltTx.timeBounds.maxTime)).toBeGreaterThan(
@@ -538,7 +587,9 @@ describe('StellarService', () => {
           configurable: true,
         });
 
-        const status = await service.getTransactionStatus('cached-tx-with-horizon-error');
+        const status = await service.getTransactionStatus(
+          'cached-tx-with-horizon-error',
+        );
 
         expect(status).toEqual({ status: 'success', stale: true });
         expect(mockCounter.inc).toHaveBeenCalled();
@@ -578,7 +629,9 @@ describe('StellarService', () => {
           configurable: true,
         });
 
-        const status = await service.getTransactionStatus('cached-failed-tx-with-horizon-error');
+        const status = await service.getTransactionStatus(
+          'cached-failed-tx-with-horizon-error',
+        );
 
         expect(status).toEqual({ status: 'failed', stale: true });
         expect(mockCounter.inc).toHaveBeenCalled();

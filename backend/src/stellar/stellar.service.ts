@@ -48,6 +48,7 @@ import {
   generateBatchMemo,
 } from './utils/transaction-chunker';
 import { HorizonFailoverClient } from './horizon-failover';
+import { parseHorizonResult } from './horizon-result';
 import { InjectMetric } from '@willsoto/nestjs-prometheus';
 import { Counter, Histogram } from 'prom-client';
 import { TracingService } from '../tracing/tracing.service';
@@ -1135,9 +1136,12 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
         );
       } catch (error: any) {
         lastError = error;
+        const horizonResult = parseHorizonResult(error);
         const errorCode =
-          error?.response?.data?.extras?.result_codes?.operations?.[0];
-        const isOpNoTrust = errorCode === 'op_no_trust';
+          horizonResult.operationCodes[0] ?? horizonResult.transactionCode;
+        const isOpNoTrust =
+          horizonResult.classification === 'retryable' &&
+          horizonResult.operationCodes.includes('op_no_trust');
 
         this.logger.warn(
           {
@@ -1170,11 +1174,16 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     }
 
     // All retries exhausted
+    const finalResult = parseHorizonResult(lastError);
+    const finalErrorCode =
+      finalResult.transactionCode ??
+      finalResult.operationCodes[0] ??
+      (finalResult.httpStatus ? `http_${finalResult.httpStatus}` : 'unknown');
     this.logger.error(
       {
         dealId,
         maxRetries: MAX_RETRIES,
-        finalError: lastError?.message,
+        finalErrorCode,
       },
       'Escrow release failed after all retry attempts',
     );
@@ -2337,11 +2346,7 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
    * #681 — expired transactions must be rebuilt with fresh timebounds and re-submitted.
    */
   private isTxTooLateError(err: any): boolean {
-    const resultCodes = err?.response?.data?.extras?.result_codes;
-    if (resultCodes?.transaction === 'tx_too_late') return true;
-    if (typeof err?.message === 'string' && err.message.includes('tx_too_late'))
-      return true;
-    return false;
+    return parseHorizonResult(err).transactionCode === 'tx_too_late';
   }
 
   /**
@@ -2406,7 +2411,7 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
         });
         return result;
       } catch (err: any) {
-        const status: number | undefined = err?.response?.status;
+        const horizonResult = parseHorizonResult(err);
         const isTimeout =
           err?.code === 'ECONNABORTED' || err?.message?.includes('timeout');
 
@@ -2420,7 +2425,12 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
         }
 
         const isRetryable =
-          (status !== undefined && RETRYABLE.has(status)) || isTimeout;
+          (horizonResult.classification === 'retryable' &&
+            horizonResult.transactionCode === null &&
+            horizonResult.operationCodes.length === 0 &&
+            horizonResult.httpStatus !== null &&
+            RETRYABLE.has(horizonResult.httpStatus)) ||
+          isTimeout;
 
         if (!isRetryable || attempt === MAX_RETRIES) {
           throw err;
@@ -2430,8 +2440,14 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
         const randomJitter = Math.floor(Math.random() * 500);
         const delayMs = baseDelayMs * Math.pow(2, attempt) + randomJitter;
         this.logger.warn(
-          { attempt, status, delayMs, jitter: randomJitter },
-          `Transient Horizon error (${status ?? 'timeout'}); retrying with exponential backoff and jitter in ${delayMs}ms`,
+          {
+            attempt,
+            status: horizonResult.httpStatus,
+            classification: horizonResult.classification,
+            delayMs,
+            jitter: randomJitter,
+          },
+          `Transient Horizon error (${horizonResult.httpStatus ?? 'timeout'}); retrying with exponential backoff and jitter in ${delayMs}ms`,
         );
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
@@ -2459,10 +2475,10 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
       try {
         return await this.server.submitTransaction(currentTx);
       } catch (err: any) {
-        const status: number | undefined = err?.response?.status;
+        const horizonResult = parseHorizonResult(err);
         const isTimeout =
           err?.code === 'ECONNABORTED' || err?.message?.includes('timeout');
-        const isTooLate = this.isTxTooLateError(err);
+        const isTooLate = horizonResult.transactionCode === 'tx_too_late';
 
         // tx_too_late: rebuild with fresh timebounds and re-sign (#681)
         if (isTooLate && attempt < MAX_RETRIES) {
@@ -2486,7 +2502,12 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
         }
 
         const isRetryable =
-          (status !== undefined && RETRYABLE.has(status)) || isTimeout;
+          (horizonResult.classification === 'retryable' &&
+            horizonResult.transactionCode === null &&
+            horizonResult.operationCodes.length === 0 &&
+            horizonResult.httpStatus !== null &&
+            RETRYABLE.has(horizonResult.httpStatus)) ||
+          isTimeout;
 
         if (!isRetryable || STELLAR_RETRY_POLICY.isExhausted(attempt)) {
           throw err;
@@ -2496,8 +2517,14 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
         const randomJitter = Math.floor(Math.random() * 500);
         const delayMs = baseDelayMs * Math.pow(2, attempt) + randomJitter;
         this.logger.warn(
-          { attempt, status, delayMs, jitter: randomJitter },
-          `Transient Horizon error (${status ?? 'timeout'}); retrying with exponential backoff and jitter in ${delayMs}ms`,
+          {
+            attempt,
+            status: horizonResult.httpStatus,
+            classification: horizonResult.classification,
+            delayMs,
+            jitter: randomJitter,
+          },
+          `Transient Horizon error (${horizonResult.httpStatus ?? 'timeout'}); retrying with exponential backoff and jitter in ${delayMs}ms`,
         );
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
@@ -2508,14 +2535,7 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
    * Checks whether a Horizon submission error indicates tx_insufficient_fee.
    */
   private isInsufficientFeeError(err: any): boolean {
-    const resultCodes = err?.response?.data?.extras?.result_codes;
-    if (resultCodes?.transaction === 'tx_insufficient_fee') return true;
-    if (
-      typeof err?.message === 'string' &&
-      err.message.includes('tx_insufficient_fee')
-    )
-      return true;
-    return false;
+    return parseHorizonResult(err).transactionCode === 'tx_insufficient_fee';
   }
 
   /**
@@ -2619,13 +2639,27 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
       });
       return result;
     } catch (err: any) {
-      const errorCode: string =
-        err?.response?.data?.extras?.result_codes?.transaction ?? err.message;
+      const horizonResult = parseHorizonResult(err);
+      const errorCode =
+        horizonResult.operationCodes[0] ??
+        horizonResult.transactionCode ??
+        (horizonResult.httpStatus
+          ? `http_${horizonResult.httpStatus}`
+          : 'unknown');
       await this.saveLog({
         xdrBody: signedXdr,
         status: TxStatus.FAILED,
         errorCode,
       });
+      this.logger.warn(
+        {
+          classification: horizonResult.classification,
+          transactionCode: horizonResult.transactionCode,
+          operationCodes: horizonResult.operationCodes,
+          httpStatus: horizonResult.httpStatus,
+        },
+        'Stellar transaction submission failed',
+      );
       throw err;
     }
   }
@@ -2666,7 +2700,9 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     // 2. Horizon query.
     try {
       const tx = await this.server.transactions().transaction(txId).call();
-      const status: 'success' | 'failed' = tx.successful ? 'success' : 'failed';
+      const horizonResult = parseHorizonResult(tx);
+      const status: 'success' | 'failed' =
+        horizonResult.successful === true ? 'success' : 'failed';
 
       // 3. Write-through — only cache terminal states.
       await this.setCachedTxStatus(txId, status);
@@ -2679,8 +2715,15 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
       }
 
       // Horizon error - try stale fallback
+      const horizonResult = parseHorizonResult(err);
       this.logger.warn(
-        { txId, error: (err as Error).message },
+        {
+          txId,
+          classification: horizonResult.classification,
+          transactionCode: horizonResult.transactionCode,
+          operationCodes: horizonResult.operationCodes,
+          httpStatus: horizonResult.httpStatus,
+        },
         'Horizon error during transaction status check, attempting stale fallback',
       );
 
@@ -3089,10 +3132,14 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
    * Retrieves transaction logs using cursor-based pagination.
    * Issue #740 — Cursor-Based Pagination for Transaction Logs
    */
-  async getSignedTransactionExport(txHash: string): Promise<Record<string, unknown>> {
+  async getSignedTransactionExport(
+    txHash: string,
+  ): Promise<Record<string, unknown>> {
     const normalizedHash = txHash.trim();
     if (!/^[a-fA-F0-9]{64}$/.test(normalizedHash)) {
-      throw new BadRequestException('Transaction hash must be a 64-character hex value.');
+      throw new BadRequestException(
+        'Transaction hash must be a 64-character hex value.',
+      );
     }
 
     const transactionLog = await this.txLogRepo.findOne({
@@ -3128,8 +3175,9 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
       expiresAt,
     };
 
-    const signingSecret =
-      this.config.get<string>('TRANSACTION_EXPORT_SIGNING_SECRET');
+    const signingSecret = this.config.get<string>(
+      'TRANSACTION_EXPORT_SIGNING_SECRET',
+    );
     if (!signingSecret) {
       throw new ServiceUnavailableException(
         'Transaction export signing is not configured.',

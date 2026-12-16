@@ -140,6 +140,47 @@ describe('StellarController', () => {
     expect(mockStellarService.submitTransaction).toHaveBeenCalledWith(xdr);
   });
 
+  it('returns normalized Horizon failures without exposing provider payloads', async () => {
+    const keypair = Keypair.random();
+    const tx = new TransactionBuilder(new Account(keypair.publicKey(), '0'), {
+      fee: '100',
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(Operation.inflation({}))
+      .setTimeout(30)
+      .build();
+    const providerSecret = 'provider-payload-secret';
+    mockStellarService.submitTransaction.mockRejectedValue({
+      response: {
+        status: 400,
+        data: {
+          secret: providerSecret,
+          extras: { result_codes: { transaction: 'tx_bad_auth' } },
+        },
+      },
+    });
+
+    let thrown: unknown;
+    try {
+      await controller.submitTransaction(
+        tx.toXDR(),
+        mockRequest(keypair.publicKey()) as any,
+      );
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(HttpException);
+    const response = (thrown as HttpException).getResponse();
+    expect((thrown as HttpException).getStatus()).toBe(HttpStatus.BAD_REQUEST);
+    expect(response).toMatchObject({
+      code: 'STELLAR_SUBMISSION_FAILED',
+      classification: 'terminal',
+      transactionCode: 'tx_bad_auth',
+    });
+    expect(JSON.stringify(response)).not.toContain(providerSecret);
+  });
+
   describe('setupPlatformMultiSig (Issue #352)', () => {
     it('should setup multi-sig for admin users', async () => {
       const signer1 = Keypair.random();
