@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
@@ -9,6 +9,7 @@ import {
   MAIN_QUEUE_DLQ,
   MAIN_QUEUE_NAME,
 } from './queue.dlq.constants';
+import { QueueBackpressureService } from './queue-backpressure.service';
 
 export type QueueEventOutcome = 'published' | 'acked' | 'nacked' | 'retried' | 'dead_lettered';
 
@@ -29,6 +30,7 @@ export interface QueueAnalyticsSnapshot {
   avgProcessingMs: number;
   byPattern: Record<string, Record<QueueEventOutcome, number>>;
   depths: QueueDepth[];
+  backpressure?: import('./queue-backpressure.service').BackpressureStatus;
 }
 
 interface Sample {
@@ -61,6 +63,7 @@ export class QueueAnalyticsService {
   constructor(
     private readonly http: HttpService,
     private readonly config: ConfigService,
+    @Optional() private readonly backpressure?: QueueBackpressureService,
   ) {
     this.windowMs =
       Number(this.config.get('QUEUE_ANALYTICS_WINDOW_SECONDS', 300)) * 1000;
@@ -102,6 +105,7 @@ export class QueueAnalyticsService {
       avgProcessingMs: durationCount === 0 ? 0 : durationTotal / durationCount,
       byPattern,
       depths: this.depths,
+      backpressure: this.backpressure?.getStatus(),
     };
   }
 

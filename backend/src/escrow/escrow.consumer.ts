@@ -10,6 +10,8 @@ import {
 } from '../queue/retry-policy';
 import { ESCROW_MAX_DELIVERY_ATTEMPTS } from '../queue/queue.dlq.constants';
 import { ESCROW_ROUTING_KEYS } from '../queue/queue-ownership.constants';
+import { QueueAnalyticsService } from '../queue/queue-analytics.service';
+import { QueueBackpressureService } from '../queue/queue-backpressure.service';
 
 interface DealDeliveredPayload {
   tradeDealId: string;
@@ -60,6 +62,8 @@ export class EscrowConsumer implements OnApplicationShutdown {
     @Optional()
     @InjectMetric('escrow_release_dlq_total')
     private readonly dlqTotal?: Counter<string>,
+    @Optional() private readonly analytics?: QueueAnalyticsService,
+    @Optional() private readonly backpressure?: QueueBackpressureService,
   ) {}
 
   // ── Shutdown hook (#696) ────────────────────────────────────────────────────
@@ -171,9 +175,29 @@ export class EscrowConsumer implements OnApplicationShutdown {
       return;
     }
 
-    const job = this.processDealDelivered(payload, context).finally(() =>
-      this.activeJobs.delete(job),
-    );
+    const startedAt = Date.now();
+    this.backpressure?.markStart();
+    const job = this.processDealDelivered(payload, context)
+      .then(() => {
+        const durationMs = Date.now() - startedAt;
+        const failed = Boolean((originalMsg as any)?.__queueFailed);
+        this.analytics?.record('deal.delivered', failed ? 'nacked' : 'acked', durationMs);
+        this.backpressure?.record(durationMs, !failed);
+      })
+      .catch((err) => {
+        const durationMs = Date.now() - startedAt;
+        this.analytics?.record('deal.delivered', 'nacked', durationMs);
+        this.backpressure?.record(durationMs, false);
+        this.logger.error(`Unhandled escrow consumer error: ${err?.message}`);
+      })
+      .finally(async () => {
+        this.activeJobs.delete(job);
+        try {
+          await this.backpressure?.maybeApply(channel);
+        } catch (e: any) {
+          this.logger.warn(`Failed to apply queue backpressure: ${e?.message}`);
+        }
+      });
 
     this.activeJobs.add(job);
   }
@@ -223,6 +247,7 @@ export class EscrowConsumer implements OnApplicationShutdown {
     } catch (error) {
       await this.idempotency.releaseLease(idempotencyKey);
       const err = error as Error;
+      (originalMsg as any).__queueFailed = true;
 
       if (exhausted) {
         // All broker-level retries exhausted — route to DLQ.
