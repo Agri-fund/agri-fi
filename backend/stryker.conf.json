@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stryker-mutator/stryker/master/packages/core/schema/stryker-schema.json",
+  "testRunner": "jest",
+  "jest": { "configFile": "jest.config.js", "enableFindRelatedTests": true },
+  "checkers": ["typescript"],
+  "tsconfigFile": "tsconfig.json",
+  "mutate": [
+    "src/escrow/payout-split.ts",
+    "src/escrow/escrow.service.ts",
+    "src/escrow/failed-payments.service.ts",
+    "src/escrow/milestone-partial-release.service.ts",
+    "src/investments/fee-calculator.service.ts",
+    "src/investments/investments.service.ts",
+    "src/queue/idempotency.service.ts",
+    "!src/**/*.spec.ts"
+  ],
+  "mutator": {
+    "excludedMutations": ["StringLiteral", "ObjectLiteral"]
+  },
+  "reporters": ["clear-text", "progress", "html", "json"],
+  "htmlReporter": { "fileName": "reports/mutation/index.html" },
+  "jsonReporter": { "fileName": "reports/mutation/mutation.json" },
+  "tempDirName": ".stryker-tmp",
+  "concurrency": 2,
+  "timeoutMS": 10000,
+  "coverageAnalysis": "perTest",
+  "thresholds": { "high": 80, "low": 60, "break": 50 }
+}
