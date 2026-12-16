@@ -35,6 +35,8 @@ import { ESCROW_RELEASE_NOTIFY } from './queue.constants';
 import { decryptPayload } from './queue.crypto';
 import { IdempotencyService } from './idempotency.service';
 import { ESCROW_ROUTING_KEYS } from '../escrow/escrow-consumer.registry';
+import { QueueAnalyticsService } from './queue-analytics.service';
+import { QueueBackpressureService } from './queue-backpressure.service';
 
 /**
  * Canonical ownership of RabbitMQ routing keys (see #959).
@@ -89,6 +91,8 @@ export class QueueProcessor implements OnApplicationShutdown {
     private readonly logger: PinoLogger,
     private readonly idempotency: IdempotencyService,
     @Optional() private readonly dataSource?: DataSource,
+    @Optional() private readonly analytics?: QueueAnalyticsService,
+    @Optional() private readonly backpressure?: QueueBackpressureService,
   ) {
     (this.logger as any).setContext(QueueProcessor.name);
   }
@@ -135,7 +139,35 @@ export class QueueProcessor implements OnApplicationShutdown {
       return;
     }
 
-    const job = fn().finally(() => this.activeJobs.delete(job));
+    const startedAt = Date.now();
+    this.backpressure?.markStart();
+    const job = fn()
+      .then(() => {
+        const durationMs = Date.now() - startedAt;
+        const failed = Boolean((msg as any)?.__queueFailed);
+        this.analytics?.record(pattern, failed ? 'nacked' : 'acked', durationMs);
+        this.backpressure?.record(durationMs, !failed);
+      })
+      .catch((err) => {
+        const durationMs = Date.now() - startedAt;
+        this.analytics?.record(pattern, 'nacked', durationMs);
+        this.backpressure?.record(durationMs, false);
+        this.logger.error(
+          { event: pattern, error: err?.message },
+          `Unhandled error in tracked queue handler ${pattern}`,
+        );
+      })
+      .finally(async () => {
+        this.activeJobs.delete(job);
+        try {
+          await this.backpressure?.maybeApply(channel);
+        } catch (e: any) {
+          this.logger.warn(
+            { event: pattern, error: e?.message },
+            'Failed to apply queue backpressure prefetch adjustment',
+          );
+        }
+      });
     this.activeJobs.add(job);
   }
 
@@ -174,6 +206,7 @@ export class QueueProcessor implements OnApplicationShutdown {
         `${pattern} decryption failed — routing to DLQ`,
       );
       // Undecryptable payloads can never succeed on retry — send straight to DLQ.
+      (msg as any).__queueFailed = true;
       channel.nack(msg, false, false);
       return null;
     }
@@ -193,6 +226,7 @@ export class QueueProcessor implements OnApplicationShutdown {
   ): void {
     const attempt = getDeliveryAttempt(msg);
     const exhausted = attempt >= DEFAULT_QUEUE_MAX_RETRIES;
+    (msg as any).__queueFailed = true;
 
     this.logger.warn(
       {

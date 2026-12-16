@@ -6,6 +6,8 @@ import { QueueService } from './queue.service';
 import { QueueTopologyService } from './queue-topology.service';
 import { IdempotencyService } from './idempotency.service';
 import { QueueAnalyticsService } from './queue-analytics.service';
+import { QueueBackpressureService } from './queue-backpressure.service';
+import { QueueBackpressureController } from './queue-backpressure.controller';
 import { QUEUE_SERVICE } from './queue.constants';
 import {
   MAIN_QUEUE_NAME,
@@ -14,6 +16,7 @@ import {
 } from './queue.dlq.constants';
 import { HttpModule } from '@nestjs/axios';
 import { OutboxModule } from '../outbox/outbox.module';
+import { makeGaugeProvider } from '@willsoto/nestjs-prometheus';
 export { QUEUE_SERVICE } from './queue.constants';
 
 @Module({
@@ -46,12 +49,19 @@ export { QUEUE_SERVICE } from './queue.constants';
       },
     ]),
   ],
+  controllers: [QueueBackpressureController],
   providers: [
     QueueService,
     QueueAlertService,
     QueueTopologyService,
     IdempotencyService,
     QueueAnalyticsService,
+    QueueBackpressureService,
+    makeGaugeProvider({ name: 'queue_backpressure_prefetch', help: 'Current adaptive RabbitMQ prefetch/concurrency for queue consumers.' }),
+    makeGaugeProvider({ name: 'queue_backpressure_error_rate', help: 'Rolling error rate (0-1) used by queue backpressure controller.' }),
+    makeGaugeProvider({ name: 'queue_backpressure_latency_ms', help: 'Rolling average processing latency in ms used by queue backpressure controller.' }),
+    makeGaugeProvider({ name: 'queue_backpressure_inflight', help: 'Number of in-flight queue jobs observed by backpressure controller.' }),
+    makeGaugeProvider({ name: 'queue_backpressure_override_active', help: 'Whether a manual queue backpressure override is active (1=yes, 0=no).' }),
   ],
   exports: [
     QueueService,
@@ -60,6 +70,7 @@ export { QUEUE_SERVICE } from './queue.constants';
     OutboxModule,
     IdempotencyService,
     QueueAnalyticsService,
+    QueueBackpressureService,
   ],
 })
 export class QueueModule {}
