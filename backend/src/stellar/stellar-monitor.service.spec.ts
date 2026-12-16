@@ -7,7 +7,10 @@ import { StellarMonitorService } from './stellar-monitor.service';
 import { StellarService } from './stellar.service';
 import { AccountMergeRecovery } from './entities/account-merge-recovery.entity';
 import { UnrecognisedPayment } from './entities/unrecognised-payment.entity';
-import { Investment, InvestmentStatus } from '../investments/entities/investment.entity';
+import {
+  Investment,
+  InvestmentStatus,
+} from '../investments/entities/investment.entity';
 import { register } from 'prom-client';
 
 jest.mock('axios');
@@ -63,7 +66,9 @@ describe('StellarMonitorService — payment streaming (integration)', () => {
     unrecognisedPaymentRepo = {
       findOne: jest.fn().mockResolvedValue(null),
       create: jest.fn((data) => data),
-      save: jest.fn().mockImplementation(async (r) => ({ id: 'uuid-unrecognised', ...r })),
+      save: jest
+        .fn()
+        .mockImplementation(async (r) => ({ id: 'uuid-unrecognised', ...r })),
     } as any;
 
     investmentRepo = {
@@ -193,8 +198,8 @@ describe('StellarMonitorService — payment streaming (integration)', () => {
 
       // No duplicate found
       investmentRepo.findOne
-        .mockResolvedValueOnce(null)   // duplicate check via stellarTxId
-        .mockResolvedValueOnce(null)   // duplicate check via unrecognisedPaymentRepo handled separately
+        .mockResolvedValueOnce(null) // duplicate check via stellarTxId
+        .mockResolvedValueOnce(null) // duplicate check via unrecognisedPaymentRepo handled separately
         .mockResolvedValueOnce(pendingInvestment as Investment); // investment lookup
 
       // unrecognisedPaymentRepo is already mocked to return null
@@ -219,7 +224,10 @@ describe('StellarMonitorService — payment streaming (integration)', () => {
     });
 
     it('ignores non-payment operation types', async () => {
-      const payment = makePayment({ type: 'create_account', to: PLATFORM_ACCOUNT });
+      const payment = makePayment({
+        type: 'create_account',
+        to: PLATFORM_ACCOUNT,
+      });
       await (service as any).handleIncomingPayment(payment);
       expect(investmentRepo.save).not.toHaveBeenCalled();
     });
@@ -243,7 +251,9 @@ describe('StellarMonitorService — payment streaming (integration)', () => {
       // findOne for stellarTxId → null (not confirmed)
       investmentRepo.findOne.mockResolvedValueOnce(null);
       // findOne for unrecognised payment → hit
-      unrecognisedPaymentRepo.findOne.mockResolvedValueOnce({ id: 'existing-uuid' } as any);
+      unrecognisedPaymentRepo.findOne.mockResolvedValueOnce({
+        id: 'existing-uuid',
+      } as any);
 
       const payment = makePayment({ to: PLATFORM_ACCOUNT });
       await (service as any).handleIncomingPayment(payment);
@@ -277,7 +287,7 @@ describe('StellarMonitorService — payment streaming (integration)', () => {
     it('logs unrecognised payment when investment not found in DB', async () => {
       // No duplicate
       investmentRepo.findOne
-        .mockResolvedValueOnce(null)  // duplicate stellarTxId check
+        .mockResolvedValueOnce(null) // duplicate stellarTxId check
         .mockResolvedValueOnce(null); // investment lookup → not found
       unrecognisedPaymentRepo.findOne.mockResolvedValueOnce(null);
 
@@ -350,8 +360,16 @@ describe('StellarMonitorService — payment streaming (integration)', () => {
     it('advances lastProcessedPagingToken to the latest payment id', async () => {
       mockServer.payments().call.mockResolvedValueOnce({
         records: [
-          makePayment({ id: 'token-001', to: PLATFORM_ACCOUNT, type: 'create_account' }),
-          makePayment({ id: 'token-002', to: PLATFORM_ACCOUNT, type: 'create_account' }),
+          makePayment({
+            id: 'token-001',
+            to: PLATFORM_ACCOUNT,
+            type: 'create_account',
+          }),
+          makePayment({
+            id: 'token-002',
+            to: PLATFORM_ACCOUNT,
+            type: 'create_account',
+          }),
         ],
       });
 
@@ -393,10 +411,7 @@ describe('StellarMonitorService — payment streaming (integration)', () => {
       unrecognisedPaymentRepo.findOne.mockResolvedValue(null);
       mockedAxios.post.mockResolvedValue({ status: 200 });
 
-      const spy = jest.spyOn(
-        (service as any).paymentsUnmatchedCounter,
-        'inc',
-      );
+      const spy = jest.spyOn((service as any).paymentsUnmatchedCounter, 'inc');
 
       const payment = makePayment({ to: PLATFORM_ACCOUNT });
       // memo will return null  → unrecognised
@@ -651,7 +666,7 @@ describe('StellarMonitorService — Account Merge Recovery', () => {
         ...recovery,
         status: 'failed',
         paymentRetryAttempts: 3,
-        lastErrorMessage: 'Account creation failed',
+        lastErrorMessage: 'unknown',
       });
 
       mockedAxios.post.mockResolvedValueOnce({ status: 200 });
@@ -662,7 +677,7 @@ describe('StellarMonitorService — Account Merge Recovery', () => {
         expect.objectContaining({
           status: 'failed',
           paymentRetryAttempts: 3,
-          lastErrorMessage: 'Account creation failed',
+          lastErrorMessage: 'unknown',
         }),
       );
 
@@ -698,7 +713,7 @@ describe('StellarMonitorService — Account Merge Recovery', () => {
       (mergeRecoveryRepo.save as jest.Mock).mockResolvedValueOnce({
         ...recovery,
         paymentRetryAttempts: 1,
-        lastErrorMessage: 'Horizon timeout',
+        lastErrorMessage: 'unknown',
       });
 
       await (service as any).attemptMergeRecovery(recovery);
@@ -707,6 +722,39 @@ describe('StellarMonitorService — Account Merge Recovery', () => {
         expect.objectContaining({ paymentRetryAttempts: 1 }),
       );
 
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+    });
+
+    it('stops recovery immediately on a terminal Horizon result', async () => {
+      const recovery = {
+        id: 'recovery-terminal',
+        originalPublicKey: mockOriginalKey,
+        mergedPublicKey: mockMergedKey,
+        replacementPublicKey: null,
+        status: 'detected' as const,
+        paymentRetryAttempts: 0,
+        lastErrorMessage: null,
+      };
+      (
+        stellarService.createReplacementAccount as jest.Mock
+      ).mockRejectedValueOnce({
+        response: {
+          status: 400,
+          data: {
+            extras: { result_codes: { transaction: 'tx_bad_auth' } },
+          },
+        },
+      });
+
+      await (service as any).attemptMergeRecovery(recovery);
+
+      expect(mergeRecoveryRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'failed',
+          paymentRetryAttempts: 0,
+          lastErrorMessage: 'tx_bad_auth',
+        }),
+      );
       expect(mockedAxios.post).not.toHaveBeenCalled();
     });
   });

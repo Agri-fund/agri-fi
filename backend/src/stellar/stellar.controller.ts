@@ -26,6 +26,7 @@ import { Throttle } from '@nestjs/throttler';
 import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
 import { StellarService } from './stellar.service';
+import { parseHorizonResult } from './horizon-result';
 import { AuditService } from '../audit/audit.service';
 import { User } from '../auth/entities/user.entity';
 import {
@@ -81,6 +82,14 @@ export class StellarController {
     status: 400,
     description: 'Invalid XDR or transaction rejected',
   })
+  @ApiResponse({
+    status: 502,
+    description: 'Unrecognized Horizon submission failure',
+  })
+  @ApiResponse({
+    status: 503,
+    description: 'Retryable Horizon submission failure',
+  })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 429, description: 'Too Many Requests' })
@@ -117,16 +126,38 @@ export class StellarController {
         HttpStatus.FORBIDDEN,
       );
     }
-    const result = await this.stellarService.submitTransaction(signedXdr, {
-      allowedOpTypes: [
-        'payment',
-        'changeTrust',
-        'manageSellOffer',
-        'manageBuyOffer',
-        'pathPaymentStrictSend',
-        'pathPaymentStrictReceive',
-      ],
-    });
+    let result: any;
+    try {
+      result = await this.stellarService.submitTransaction(signedXdr, {
+        allowedOpTypes: [
+          'payment',
+          'changeTrust',
+          'manageSellOffer',
+          'manageBuyOffer',
+          'pathPaymentStrictSend',
+          'pathPaymentStrictReceive',
+        ],
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      const horizonResult = parseHorizonResult(error);
+      const status =
+        horizonResult.classification === 'terminal'
+          ? HttpStatus.BAD_REQUEST
+          : horizonResult.classification === 'retryable'
+            ? HttpStatus.SERVICE_UNAVAILABLE
+            : HttpStatus.BAD_GATEWAY;
+      throw new HttpException(
+        {
+          code: 'STELLAR_SUBMISSION_FAILED',
+          message: 'Stellar transaction submission failed.',
+          classification: horizonResult.classification,
+          transactionCode: horizonResult.transactionCode,
+          operationCodes: horizonResult.operationCodes,
+        },
+        status,
+      );
+    }
     return { hash: result?.hash ?? (result as any)?.id, success: true };
   }
 

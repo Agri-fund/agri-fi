@@ -8,12 +8,17 @@ import { Horizon, Keypair } from '@stellar/stellar-sdk';
 import { Counter, register } from 'prom-client';
 import axios from 'axios';
 import { AccountMergeRecovery } from './entities/account-merge-recovery.entity';
+import { parseHorizonResult } from './horizon-result';
 import { UnrecognisedPayment } from './entities/unrecognised-payment.entity';
 import { StellarService } from './stellar.service';
-import { Investment, InvestmentStatus } from '../investments/entities/investment.entity';
+import {
+  Investment,
+  InvestmentStatus,
+} from '../investments/entities/investment.entity';
 
 /** Matches DEAL-{dealId}-INV-{investmentId} */
-const MEMO_PATTERN = /^DEAL-([^-]+-[^-]+-[^-]+-[^-]+)-INV-([^-]+-[^-]+-[^-]+-[^-]+)$/;
+const MEMO_PATTERN =
+  /^DEAL-([^-]+-[^-]+-[^-]+-[^-]+)-INV-([^-]+-[^-]+-[^-]+-[^-]+)$/;
 
 interface HorizonPaymentRecord {
   id: string;
@@ -49,9 +54,7 @@ interface HorizonPaymentRecord {
  * - 60-second polling fallback for missed stream events
  */
 @Injectable()
-export class StellarMonitorService
-  implements OnModuleInit, OnModuleDestroy
-{
+export class StellarMonitorService implements OnModuleInit, OnModuleDestroy {
   private readonly server: Horizon.Server;
   private readonly platformAccountId: string | null = null;
 
@@ -274,7 +277,11 @@ export class StellarMonitorService
     const parsed = this.parseMemo(memo);
 
     if (!parsed) {
-      await this.recordUnrecognisedPayment(payment, memo, 'memo_invalid_format');
+      await this.recordUnrecognisedPayment(
+        payment,
+        memo,
+        'memo_invalid_format',
+      );
       return;
     }
 
@@ -338,9 +345,7 @@ export class StellarMonitorService
    * Fetches the memo from the parent transaction of a payment operation.
    * Returns null if unavailable or not a text memo.
    */
-  private async fetchTransactionMemo(
-    txHash: string,
-  ): Promise<string | null> {
+  private async fetchTransactionMemo(txHash: string): Promise<string | null> {
     try {
       const tx = await this.server.transactions().transaction(txHash).call();
       if ((tx as any).memo_type === 'text' && (tx as any).memo) {
@@ -360,7 +365,9 @@ export class StellarMonitorService
    * Parses a memo string matching DEAL-{dealId}-INV-{investmentId}.
    * Returns null if the memo does not match the expected format.
    */
-  parseMemo(memo: string | null): { dealId: string; investmentId: string } | null {
+  parseMemo(
+    memo: string | null,
+  ): { dealId: string; investmentId: string } | null {
     if (!memo) return null;
     const match = MEMO_PATTERN.exec(memo.trim());
     if (!match) return null;
@@ -455,9 +462,17 @@ export class StellarMonitorService
             'An incoming payment could not be matched to a pending investment.',
           color: 16753920, // Orange
           fields: [
-            { name: 'Transaction Hash', value: `\`${payment.transaction_hash}\``, inline: false },
+            {
+              name: 'Transaction Hash',
+              value: `\`${payment.transaction_hash}\``,
+              inline: false,
+            },
             { name: 'From', value: `\`${payment.from}\``, inline: false },
-            { name: 'Amount', value: `${payment.amount} ${payment.asset_code ?? 'XLM'}`, inline: true },
+            {
+              name: 'Amount',
+              value: `${payment.amount} ${payment.asset_code ?? 'XLM'}`,
+              inline: true,
+            },
             { name: 'Memo', value: memo ?? '(none)', inline: true },
             { name: 'Reason', value: reason, inline: false },
           ],
@@ -605,7 +620,16 @@ export class StellarMonitorService
         created_at: record.created_at,
       }));
     } catch (error: any) {
-      this.logger.warn('Failed to fetch recent transactions', error.message);
+      const result = parseHorizonResult(error);
+      this.logger.warn(
+        {
+          classification: result.classification,
+          transactionCode: result.transactionCode,
+          operationCodes: result.operationCodes,
+          httpStatus: result.httpStatus,
+        },
+        'Failed to fetch recent transactions',
+      );
       return [];
     }
   }
@@ -802,8 +826,14 @@ export class StellarMonitorService
         await this.processAccountMergeTx(tx);
       }
     } catch (error: any) {
+      const result = parseHorizonResult(error);
       this.logger.error(
-        { error: error.message },
+        {
+          classification: result.classification,
+          transactionCode: result.transactionCode,
+          operationCodes: result.operationCodes,
+          httpStatus: result.httpStatus,
+        },
         'Error detecting account merges',
       );
     }
@@ -887,14 +917,19 @@ export class StellarMonitorService
         // Verify the replacement account still exists before scheduling trustline retries.
         let account: any;
         try {
-          account = await this.server.loadAccount(recovery.replacementPublicKey);
+          account = await this.server.loadAccount(
+            recovery.replacementPublicKey,
+          );
         } catch (error: any) {
           if (error?.response?.status === 404) {
             recovery.status = 'account_removed';
             recovery.lastErrorMessage = 'Replacement account no longer exists';
             await this.mergeRecoveryRepo.save(recovery);
             this.logger.warn(
-              { recoveryId: recovery.id, replacementPublicKey: recovery.replacementPublicKey },
+              {
+                recoveryId: recovery.id,
+                replacementPublicKey: recovery.replacementPublicKey,
+              },
               'Account merge recovery stopped: replacement account was removed',
             );
             return;
@@ -922,34 +957,24 @@ export class StellarMonitorService
         }
       }
     } catch (error: any) {
-      recovery.lastErrorMessage = error.message;
+      const horizonResult = parseHorizonResult(error);
+      const safeErrorCode =
+        horizonResult.transactionCode ??
+        horizonResult.operationCodes[0] ??
+        (horizonResult.httpStatus
+          ? `http_${horizonResult.httpStatus}`
+          : 'unknown');
+      recovery.lastErrorMessage = safeErrorCode;
 
-      const resultCodes =
-        error?.response?.data?.extras?.result_codes?.operations ??
-        error?.response?.data?.extras?.result_codes?.transaction ??
-        [];
-      const terminalCodes = new Set([
-        'tx_bad_auth',
-        'tx_bad_auth_extra',
-        'tx_bad_seq',
-        'tx_not_found',
-        'op_no_source_account',
-        'op_already_exists',
-        'op_malformed',
-      ]);
-      const terminalProviderError =
-        error?.response?.status === 404 ||
-        (Array.isArray(resultCodes)
-          ? resultCodes.some((code: string) => terminalCodes.has(code))
-          : terminalCodes.has(resultCodes));
+      const terminalProviderError = horizonResult.classification === 'terminal';
 
-      if (terminalProviderError) {
+      if (error?.response?.status === 404 || terminalProviderError) {
         recovery.status =
           error?.response?.status === 404 ? 'account_removed' : 'failed';
         await this.mergeRecoveryRepo.save(recovery);
         if (recovery.status === 'failed') {
           this.logger.warn(
-            { recoveryId: recovery.id, error: error.message },
+            { recoveryId: recovery.id, errorCode: safeErrorCode },
             'Account merge recovery stopped: terminal provider error',
           );
         }
@@ -963,13 +988,13 @@ export class StellarMonitorService
         await this.mergeRecoveryRepo.save(recovery);
 
         // Alert ops after 3 failed attempts
-        await this.alertMergeRecoveryFailure(recovery, error);
+        await this.alertMergeRecoveryFailure(recovery, safeErrorCode);
 
         this.logger.error(
           {
             recoveryId: recovery.id,
             attempts: recovery.paymentRetryAttempts,
-            error: error.message,
+            errorCode: safeErrorCode,
           },
           'Account merge recovery failed after 3 attempts - ops alert sent',
         );
@@ -979,7 +1004,7 @@ export class StellarMonitorService
           {
             recoveryId: recovery.id,
             attempts: recovery.paymentRetryAttempts,
-            error: error.message,
+            errorCode: safeErrorCode,
           },
           'Account merge recovery attempt failed, will retry',
         );
@@ -992,7 +1017,7 @@ export class StellarMonitorService
    */
   private async alertMergeRecoveryFailure(
     recovery: AccountMergeRecovery,
-    error: Error,
+    errorCode: string,
   ): Promise<void> {
     const webhookUrl = this.config.get<string>('ALERT_WEBHOOK_URL');
     if (!webhookUrl) {
@@ -1026,7 +1051,7 @@ export class StellarMonitorService
             },
             {
               name: 'Last Error',
-              value: error.message,
+              value: errorCode,
               inline: false,
             },
             {
