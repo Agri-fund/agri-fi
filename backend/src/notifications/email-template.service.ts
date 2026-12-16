@@ -3,16 +3,66 @@ import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
 import * as path from 'path';
 import { PinoLogger } from 'nestjs-pino';
+import {
+  DEFAULT_LOCALE,
+  DEFAULT_MISSING_VARIABLE_POLICY,
+  LOCALE_FALLBACKS,
+  MISSING_VARIABLE_PLACEHOLDER,
+  MissingVariablePolicy,
+  SUPPORTED_LOCALES,
+  SupportedLocale,
+  buildLocaleChain,
+  parseLocaleFallbacks,
+} from './notification-locale.config';
 
-/** Locales with translated email templates (#897). */
-export const SUPPORTED_LOCALES = ['en', 'es', 'fr', 'pt', 'sw'] as const;
-export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
-export const DEFAULT_LOCALE: SupportedLocale = 'en';
+// Re-exported so existing imports from this module keep working (#1568
+// moved locale configuration into notification-locale.config.ts).
+export { DEFAULT_LOCALE, SUPPORTED_LOCALES };
+export type { SupportedLocale };
 
 export interface RenderedEmail {
   subject: string;
   html: string;
   text: string;
+}
+
+/**
+ * Describes how a template was rendered: which locale was asked for, which
+ * locales actually supplied the body and subject, and whether fallback was
+ * needed (#1568). Contains no variable values, so it is safe to log.
+ */
+export interface TemplateRenderReport {
+  templateName: string;
+  /** The raw preference passed in, or null when none was given. */
+  requestedLocale: string | null;
+  /** Ordered locales tried, per the documented precedence. */
+  localeChain: string[];
+  /** Locale whose template file supplied the body. */
+  templateLocale: string;
+  /** Locale whose catalog supplied the subject, or null if none had one. */
+  subjectLocale: string | null;
+  /** True when body or subject came from anything but the first chain entry. */
+  fallbackUsed: boolean;
+  /** Names (never values) of placeholders that had no supplied value. */
+  missingVariables: string[];
+}
+
+export interface RenderOptions {
+  /** Overrides the configured missing-variable policy for this call. */
+  missingVariablePolicy?: MissingVariablePolicy;
+}
+
+/** Raised when a template cannot be rendered safely (#1568). */
+export class TemplateRenderError extends Error {
+  constructor(
+    message: string,
+    readonly templateName: string,
+    readonly localeChain: string[],
+    readonly missingVariables: string[] = [],
+  ) {
+    super(message);
+    this.name = 'TemplateRenderError';
+  }
 }
 
 /**
@@ -26,12 +76,20 @@ export interface RenderedEmail {
  * Behaviour:
  * - Variable substitution supports `{{var}}` (HTML-escaped) and `{{{var}}}`
  *   (raw, used for pre-built fragments such as SVG charts / table rows).
- * - Falls back to the English template when the requested locale's file is
- *   missing so a partially-translated rollout never breaks delivery.
+ * - Walks the locale fallback chain from notification-locale.config.ts
+ *   (exact → dialect parents → configured fallbacks → English) when a
+ *   translation is missing or empty, so a partially-translated rollout never
+ *   breaks delivery or sends blank content (#1568).
+ * - Missing variables become a safe placeholder, or fail rendering when the
+ *   policy is `error` (`NOTIFICATION_TEMPLATE_MISSING_VARIABLES=error`).
+ * - Logs only template names, locales and missing variable *names* — never
+ *   variable values, which may hold tokens, emails or amounts.
  */
 @Injectable()
 export class EmailTemplateService {
   private readonly templatesDir: string;
+  private readonly localeFallbacks: Readonly<Record<string, readonly string[]>>;
+  private readonly missingVariablePolicy: MissingVariablePolicy;
   private readonly cache = new Map<string, string>();
   private readonly subjectCache = new Map<string, Record<string, string>>();
   private readonly catalogCache = new Map<string, Record<string, any>>();
@@ -44,6 +102,22 @@ export class EmailTemplateService {
     this.templatesDir =
       this.config.get<string>('EMAIL_TEMPLATES_DIR') ??
       path.resolve(process.cwd(), 'templates');
+    this.localeFallbacks = {
+      ...LOCALE_FALLBACKS,
+      ...parseLocaleFallbacks(
+        this.config.get<string>('NOTIFICATION_LOCALE_FALLBACKS'),
+      ),
+    };
+    this.missingVariablePolicy =
+      this.config.get<string>('NOTIFICATION_TEMPLATE_MISSING_VARIABLES') ===
+      'error'
+        ? 'error'
+        : DEFAULT_MISSING_VARIABLE_POLICY;
+  }
+
+  /** Ordered locales to try for a preference (see notification-locale.config). */
+  getLocaleChain(preferred?: string | null): string[] {
+    return buildLocaleChain(preferred, { fallbacks: this.localeFallbacks });
   }
 
   /** All locales that ship translated templates. */
@@ -52,24 +126,17 @@ export class EmailTemplateService {
   }
 
   /**
-   * Resolves the best available locale for a user preference: exact match,
-   * otherwise the primary subtag (`fr-CA` → `fr`), otherwise English.
+   * Resolves the best available locale for a user preference: the first
+   * entry of its fallback chain (exact match, then dialect parent such as
+   * `fr-CA` → `fr`, then configured fallbacks, then English).
    */
   resolveLocale(preferred?: string | null): SupportedLocale {
-    if (!preferred) return DEFAULT_LOCALE;
-    const lower = preferred.trim().toLowerCase();
-    if ((SUPPORTED_LOCALES as readonly string[]).includes(lower)) {
-      return lower as SupportedLocale;
-    }
-    const primary = lower.split(/[-_]/)[0];
-    if ((SUPPORTED_LOCALES as readonly string[]).includes(primary)) {
-      return primary as SupportedLocale;
-    }
-    return DEFAULT_LOCALE;
+    return this.getLocaleChain(preferred)[0] as SupportedLocale;
   }
 
   /**
-   * Renders a template in the requested locale (English fallback).
+   * Renders a template in the requested locale, walking the fallback chain
+   * for missing or empty translations.
    *
    * @param templateName e.g. "welcome", "account-lockout", "deal-digest"
    * @param vars         substitution values, e.g. { dealName, amount }
@@ -79,30 +146,122 @@ export class EmailTemplateService {
     templateName: string,
     vars: Record<string, unknown> = {},
     preferredLanguage?: string | null,
+    options: RenderOptions = {},
   ): RenderedEmail {
-    const locale = this.resolveLocale(preferredLanguage);
+    return this.renderWithReport(
+      templateName,
+      vars,
+      preferredLanguage,
+      options,
+    ).email;
+  }
 
-    let html: string;
-    try {
-      html = this.loadTemplate(templateName, locale);
-    } catch {
-      // Fallback to English when the localized template is missing (#897).
+  /**
+   * Same as {@link render}, but also returns a {@link TemplateRenderReport}
+   * describing the locale used and whether fallback occurred (#1568).
+   *
+   * @throws TemplateRenderError when no locale in the chain has a non-empty
+   *   template, or when variables are missing under the `error` policy.
+   */
+  renderWithReport(
+    templateName: string,
+    vars: Record<string, unknown> = {},
+    preferredLanguage?: string | null,
+    options: RenderOptions = {},
+  ): { email: RenderedEmail; report: TemplateRenderReport } {
+    const chain = this.getLocaleChain(preferredLanguage);
+    const policy = options.missingVariablePolicy ?? this.missingVariablePolicy;
+
+    // Body: first locale in the chain with a non-empty template file.
+    let html: string | undefined;
+    let templateLocale: string | undefined;
+    for (const locale of chain) {
+      const candidate = this.tryLoadTemplate(templateName, locale);
+      if (candidate !== undefined && candidate.trim().length > 0) {
+        html = candidate;
+        templateLocale = locale;
+        break;
+      }
       this.logger.warn(
         { templateName, locale },
-        `Missing template "${templateName}" for locale "${locale}" — falling back to English`,
+        `Missing or empty template "${templateName}" for locale "${locale}" — trying next fallback`,
       );
-      html = this.loadTemplate(templateName, DEFAULT_LOCALE);
+    }
+    if (html === undefined || templateLocale === undefined) {
+      this.logger.warn(
+        { templateName, localeChain: chain },
+        `No usable template "${templateName}" in any fallback locale`,
+      );
+      throw new TemplateRenderError(
+        `No usable template "${templateName}" for locales [${chain.join(', ')}]`,
+        templateName,
+        chain,
+      );
     }
 
-    let subjects = this.loadSubjects(locale);
-    if (!subjects[templateName]) {
-      subjects = this.loadSubjects(DEFAULT_LOCALE);
+    // Subject: first locale in the chain with a non-empty subject line.
+    let subject: string | undefined;
+    let subjectLocale: string | null = null;
+    for (const locale of chain) {
+      const candidate = this.loadSubjects(locale)[templateName];
+      if (candidate !== undefined && candidate.trim().length > 0) {
+        subject = candidate;
+        subjectLocale = locale;
+        break;
+      }
+    }
+
+    const missing = new Set<string>();
+    const body = this.substituteTracked(html, vars, missing);
+    const missingVariables = [...missing].sort();
+
+    const report: TemplateRenderReport = {
+      templateName,
+      requestedLocale: preferredLanguage ?? null,
+      localeChain: chain,
+      templateLocale,
+      subjectLocale,
+      fallbackUsed:
+        templateLocale !== chain[0] ||
+        (subjectLocale !== null && subjectLocale !== chain[0]),
+      missingVariables,
+    };
+
+    if (missingVariables.length > 0) {
+      // Names only — values are never logged (#1568).
+      this.logger.warn(
+        { templateName, locale: templateLocale, missingVariables },
+        `Template "${templateName}" rendered with missing variables`,
+      );
+      if (policy === 'error') {
+        throw new TemplateRenderError(
+          `Template "${templateName}" is missing variables: ${missingVariables.join(', ')}`,
+          templateName,
+          chain,
+          missingVariables,
+        );
+      }
+    }
+
+    if (report.fallbackUsed) {
+      this.logger.warn(
+        {
+          templateName,
+          requestedLocale: report.requestedLocale,
+          templateLocale,
+          subjectLocale,
+        },
+        `Template "${templateName}" rendered using locale fallback`,
+      );
     }
 
     return {
-      subject: subjects[templateName] ?? templateName,
-      html: this.substitute(html, vars),
-      text: this.htmlToText(this.substitute(html, vars)),
+      email: {
+        subject: subject ?? templateName,
+        html: body,
+        text: this.htmlToText(body),
+      },
+      report,
     };
   }
 
@@ -186,6 +345,18 @@ export class EmailTemplateService {
     return content;
   }
 
+  /** Like {@link loadTemplate}, but returns undefined when the file is absent. */
+  private tryLoadTemplate(
+    templateName: string,
+    locale: string,
+  ): string | undefined {
+    try {
+      return this.loadTemplate(templateName, locale);
+    } catch {
+      return undefined;
+    }
+  }
+
   private loadSubjects(locale: string): Record<string, string> {
     const cached = this.subjectCache.get(locale);
     if (cached) return cached;
@@ -225,20 +396,41 @@ export class EmailTemplateService {
 
   /**
    * Substitutes `{{var}}` (HTML-escaped) and `{{{var}}}` (raw) placeholders.
-   * Unknown variables are replaced with an empty string rather than leaking
-   * raw placeholders into delivered mail.
+   * Unknown variables are replaced with {@link MISSING_VARIABLE_PLACEHOLDER}
+   * rather than leaking raw placeholders into delivered mail.
    */
   substitute(template: string, vars: Record<string, unknown>): string {
+    return this.substituteTracked(template, vars, new Set<string>());
+  }
+
+  /** {@link substitute}, recording the names of variables with no value. */
+  private substituteTracked(
+    template: string,
+    vars: Record<string, unknown>,
+    missing: Set<string>,
+  ): string {
+    const resolve = (name: string): string => {
+      const value = this.lookup(vars, name);
+      if (value === undefined) {
+        missing.add(name);
+        return MISSING_VARIABLE_PLACEHOLDER;
+      }
+      return value;
+    };
     return template
       .replace(/\{\{\{\s*([\w.]+)\s*\}\}\}/g, (_, name: string) =>
-        this.lookup(vars, name),
+        resolve(name),
       )
       .replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, name: string) =>
-        escapeHtml(this.lookup(vars, name)),
+        escapeHtml(resolve(name)),
       );
   }
 
-  private lookup(vars: Record<string, unknown>, name: string): string {
+  /** Returns the stringified value, or undefined when it is null/undefined. */
+  private lookup(
+    vars: Record<string, unknown>,
+    name: string,
+  ): string | undefined {
     const value = name
       .split('.')
       .reduce<unknown>(
@@ -248,7 +440,7 @@ export class EmailTemplateService {
             : undefined,
         vars as unknown,
       );
-    if (value === null || value === undefined) return '';
+    if (value === null || value === undefined) return undefined;
     return String(value);
   }
 
