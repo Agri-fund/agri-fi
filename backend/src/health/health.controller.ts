@@ -31,6 +31,39 @@ export class HealthController {
     private config: ConfigService,
   ) {}
 
+  private getDeploymentMetadata() {
+    const normalize = (value: unknown, maxLength = 256): string | null => {
+      if (typeof value !== 'string') return null;
+      const trimmed = value.trim();
+      if (!trimmed || trimmed.length > maxLength) return null;
+      return /^[A-Za-z0-9._:/+-]+$/.test(trimmed) ? trimmed : null;
+    };
+
+    return {
+      imageDigest: normalize(this.config.get('DEPLOYMENT_IMAGE_DIGEST')),
+      commitSha: normalize(this.config.get('DEPLOYMENT_COMMIT_SHA'), 64),
+      releaseId: normalize(this.config.get('DEPLOYMENT_RELEASE_ID')),
+    };
+  }
+
+  private addDeploymentMetadata<T>(result: T): T & { deployment: ReturnType<HealthController['getDeploymentMetadata']> } {
+    if (Array.isArray(result)) {
+      return result as T & { deployment: ReturnType<HealthController['getDeploymentMetadata']> };
+    }
+    return { ...(result as object), deployment: this.getDeploymentMetadata() } as T & {
+      deployment: ReturnType<HealthController['getDeploymentMetadata']>;
+    };
+  }
+
+  private getDiskThresholdPercent(): number {
+    const configured = Number(
+      this.config.get('HEALTH_DISK_THRESHOLD_PERCENT', '90'),
+    );
+    return Number.isFinite(configured)
+      ? Math.min(100, Math.max(1, configured))
+      : 90;
+  }
+
   @Get('live')
   @ApiOperation({
     summary: 'Liveness probe',
@@ -41,7 +74,7 @@ export class HealthController {
   })
   @ApiResponse({ status: 200, description: 'Process is alive' })
   checkLive() {
-    return { status: 'ok' };
+    return { status: 'ok', deployment: this.getDeploymentMetadata() };
   }
 
   @Get('ready')
@@ -55,11 +88,12 @@ export class HealthController {
   @ApiResponse({ status: 200, description: 'All dependencies healthy' })
   @ApiResponse({ status: 503, description: 'One or more dependencies unavailable' })
   async checkReady() {
-    return this.health.check([
+    const result = await this.health.check([
       () => this.db.pingCheck('database'),
       () => this.redis.isHealthy('redis'),
       () => this.rabbitmq.isHealthy('rabbitmq'),
     ]);
+    return this.addDeploymentMetadata(result);
   }
 
   @Get()
@@ -73,7 +107,7 @@ export class HealthController {
   @ApiResponse({ status: 200, description: 'All services healthy' })
   @ApiResponse({ status: 503, description: 'Service unavailable' })
   async check() {
-    return this.health.check([
+    const result = await this.health.check([
       () => this.db.pingCheck('database'),
       // Checks the live ClientProxy connection used by QueueService so that
       // a broker outage is reflected immediately rather than on the next
@@ -87,6 +121,7 @@ export class HealthController {
           thresholdPercent: this.getDiskThresholdPercent(),
         }),
     ]);
+    return this.addDeploymentMetadata(result);
   }
 
   @Get('stellar')
@@ -137,7 +172,8 @@ export class HealthController {
     description: 'All Horizon nodes are unreachable',
   })
   async checkStellar() {
-    return this.health.check([() => this.stellar.isHealthy('stellar')]);
+    const result = await this.health.check([() => this.stellar.isHealthy('stellar')]);
+    return this.addDeploymentMetadata(result);
   }
 
   @Get('stellar/check')
@@ -158,7 +194,8 @@ export class HealthController {
     description: 'All Horizon nodes are unreachable',
   })
   async checkStellarActive() {
-    return this.health.check([() => this.stellar.checkAllNodes('stellar')]);
+    const result = await this.health.check([() => this.stellar.checkAllNodes('stellar')]);
+    return this.addDeploymentMetadata(result);
   }
 
   @Get('detail')
@@ -183,7 +220,7 @@ export class HealthController {
     description: 'One or more dependencies unhealthy',
   })
   async checkDetail() {
-    return this.health.check([
+    const result = await this.health.check([
       () => this.db.pingCheck('database'),
       () => this.rabbitmq.isHealthy('rabbitmq'),
       () => this.redis.isHealthy('redis'),
@@ -197,5 +234,6 @@ export class HealthController {
           thresholdPercent: this.getDiskThresholdPercent(),
         }),
     ]);
+    return this.addDeploymentMetadata(result);
   }
 }

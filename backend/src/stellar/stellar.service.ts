@@ -1,15 +1,17 @@
 import {
+  BadRequestException,
   Injectable,
   Inject,
   OnModuleDestroy,
   OnModuleInit,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { PinoLogger } from 'nestjs-pino';
-import { createHash } from 'crypto';
+import { createHash, createHmac } from 'crypto';
 import axios from 'axios';
 import {
   TransactionLog,
@@ -3087,6 +3089,65 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
    * Retrieves transaction logs using cursor-based pagination.
    * Issue #740 — Cursor-Based Pagination for Transaction Logs
    */
+  async getSignedTransactionExport(txHash: string): Promise<Record<string, unknown>> {
+    const normalizedHash = txHash.trim();
+    if (!/^[a-fA-F0-9]{64}$/.test(normalizedHash)) {
+      throw new BadRequestException('Transaction hash must be a 64-character hex value.');
+    }
+
+    const transactionLog = await this.txLogRepo.findOne({
+      where: { txHash: normalizedHash },
+    });
+
+    let providerResponse: Record<string, unknown> | null = null;
+    try {
+      const response: any = await this.server
+        .transactions()
+        .transaction(normalizedHash)
+        .call();
+      providerResponse = {
+        successful: response.successful,
+        ledger: response.ledger,
+        createdAt: response.created_at,
+        sourceAccount: response.source_account,
+        feeCharged: response.fee_charged,
+        operationCount: response.operation_count,
+      };
+    } catch (error: any) {
+      if (error?.response?.status !== 404) throw error;
+    }
+
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const artifact = {
+      version: 1,
+      transactionHash: normalizedHash,
+      status: transactionLog?.status ?? null,
+      errorCode: transactionLog?.errorCode ?? null,
+      providerResponse,
+      createdAt: transactionLog?.createdAt?.toISOString() ?? null,
+      expiresAt,
+    };
+
+    const signingSecret =
+      this.config.get<string>('TRANSACTION_EXPORT_SIGNING_SECRET');
+    if (!signingSecret) {
+      throw new ServiceUnavailableException(
+        'Transaction export signing is not configured.',
+      );
+    }
+    const signature = createHmac('sha256', signingSecret)
+      .update(JSON.stringify(artifact))
+      .digest('hex');
+
+    return {
+      ...artifact,
+      signature: {
+        algorithm: 'HMAC-SHA256',
+        value: signature,
+      },
+    };
+  }
+
   async getTransactionLogs(
     userId?: string,
     limitParam?: number,

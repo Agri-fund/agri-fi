@@ -17,6 +17,7 @@ const mockStellarService = {
   submitTransaction: jest.fn(),
   setupPlatformMultiSig: jest.fn(),
   getPlatformMultiSigConfig: jest.fn(),
+  getSignedTransactionExport: jest.fn(),
 };
 
 const mockConfigService = {
@@ -200,6 +201,38 @@ describe('StellarController', () => {
           HttpStatus.BAD_REQUEST,
         ),
       );
+    });
+  });
+
+  describe('exportTransaction (Issue #1554)', () => {
+    const hash = 'a'.repeat(64);
+
+    it('requires an elevated role', async () => {
+      await expect(
+        controller.exportTransaction(hash, 'incident review', mockRequest(null, 'user') as any),
+      ).rejects.toThrow(HttpException);
+      expect(mockStellarService.getSignedTransactionExport).not.toHaveBeenCalled();
+    });
+
+    it('requires a reason', async () => {
+      await expect(
+        controller.exportTransaction(hash, '  ', mockRequest(null, 'admin') as any),
+      ).rejects.toThrow(HttpException);
+      expect(mockStellarService.getSignedTransactionExport).not.toHaveBeenCalled();
+    });
+
+    it('returns a signed artifact for an elevated role', async () => {
+      mockStellarService.getSignedTransactionExport.mockResolvedValue({
+        transactionHash: hash,
+        signature: { algorithm: 'HMAC-SHA256', value: 'signature' },
+      });
+
+      await expect(
+        controller.exportTransaction(hash, 'incident review', mockRequest(null, 'admin') as any),
+      ).resolves.toEqual({
+        transactionHash: hash,
+        signature: { algorithm: 'HMAC-SHA256', value: 'signature' },
+      });
     });
   });
 
