@@ -102,3 +102,7 @@ backend/test/CONCURRENCY_TEST_REPORT.md
 backend/.env
 frontend/.env.local
 storybook-static/
+
+# Stryker
+backend/.stryker-tmp/
+backend/reports/mutation/

@@ -1,0 +1,47 @@
+name: Mutation Testing (Ledger)
+
+on:
+  pull_request:
+    paths:
+      - 'backend/src/escrow/**'
+      - 'backend/src/investments/**'
+      - 'backend/src/queue/idempotency.service.ts'
+      - 'backend/stryker.conf.json'
+  workflow_dispatch:
+
+jobs:
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm i --no-save @stryker-mutator/core @stryker-mutator/jest-runner @stryker-mutator/typescript-checker
+      - name: Run scoped mutation suite
+        id: stryker
+        run: |
+          start=$(date +%s)
+          npx stryker run | tee reports-stryker.log
+          echo "runtime_seconds=$(( $(date +%s) - start ))" >> "$GITHUB_OUTPUT"
+      - name: Summarize
+        if: always()
+        run: |
+          echo "### Mutation testing" >> "$GITHUB_STEP_SUMMARY"
+          echo "Runtime: ${{ steps.stryker.outputs.runtime_seconds }}s. Surviving mutants must be reviewed or killed by new tests (see docs/testing/mutation-testing.md)." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report
+          path: |
+            backend/reports/mutation/
+            backend/reports-stryker.log
+          retention-days: 30
