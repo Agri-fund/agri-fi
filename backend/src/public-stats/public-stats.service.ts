@@ -12,6 +12,7 @@ import {
   PublicStatsResponseDto,
   TopCommodityStatDto,
 } from './public-stats.dto';
+import { getDateOnlyString, isOnOrBeforeDateOnly } from '../common/date-utils';
 
 export const PUBLIC_STATS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -160,10 +161,11 @@ export class PublicStatsService {
     let onTimeCount = 0;
     for (const deal of deliveredDeals) {
       const recordedAt = milestoneMap.get(deal.id);
-      const deadline = new Date(deal.deliveryDate);
-      // Allow up to end of deliveryDate UTC day
-      deadline.setUTCHours(23, 59, 59, 999);
-      if (!recordedAt || recordedAt.getTime() <= deadline.getTime()) {
+
+      // Convert delivery_date (DATE column) to end of day UTC for consistent comparison.
+      const deliveryDateStr = getDateOnlyString(deal.deliveryDate);
+
+      if (!recordedAt || isOnOrBeforeDateOnly(recordedAt, deliveryDateStr)) {
         onTimeCount += 1;
       }
     }

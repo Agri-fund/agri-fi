@@ -123,9 +123,15 @@ export class TradeDeal {
   })
   totalValue: number;
 
-  @Column({ name: 'display_currency', type: 'varchar', length: 3, default: 'USD' })
+  @Column({
+    name: 'display_currency',
+    type: 'varchar',
+    length: 3,
+    default: 'USD',
+  })
   @ApiProperty({
-    description: 'Display currency (GHS, KES, NGN or USD); amounts are stored in USD',
+    description:
+      'Display currency (GHS, KES, NGN or USD); amounts are stored in USD',
     example: 'GHS',
   })
   displayCurrency: string;
@@ -282,7 +288,8 @@ export class TradeDeal {
 
   @Column({ name: 'delivery_date', type: 'date' })
   @ApiProperty({
-    description: 'Expected delivery date',
+    description:
+      "Expected delivery date (YYYY-MM-DD format). This is a date-only value representing a calendar day in the deal location's timezone, not a specific instant in time. When comparing with timestamps in code, always convert to UTC boundaries using date-utils.ts utilities to ensure consistent timezone handling across DST transitions.",
     example: '2024-06-15',
   })
   deliveryDate: Date;

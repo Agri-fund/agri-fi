@@ -29,6 +29,10 @@ import { EscrowService } from '../escrow/escrow.service';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { QueueService } from '../queue/queue.service';
+import {
+  getDateOnlyString,
+  dateOnlyToUtcStartOfDay,
+} from '../common/date-utils';
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
 const ACTIVE_DISPUTE_STATUSES = [
@@ -131,10 +135,15 @@ export class DisputesService {
       });
     }
 
-    const deliveryDeadline = new Date(deal.deliveryDate);
+    // Convert delivery_date (DATE column, stored as YYYY-MM-DD) to start of day UTC
+    // to ensure consistent date-only comparisons across all timezones.
+    // The delivery date itself is a calendar day; disputes can be raised 14 days after that day ends.
+    const deliveryDateStr = getDateOnlyString(deal.deliveryDate);
+    const deliveryDateUtc = dateOnlyToUtcStartOfDay(deliveryDateStr);
     const disputeEligibilityDate = new Date(
-      deliveryDeadline.getTime() + FOURTEEN_DAYS_MS,
+      deliveryDateUtc.getTime() + FOURTEEN_DAYS_MS,
     );
+
     if (Date.now() < disputeEligibilityDate.getTime()) {
       throw new UnprocessableEntityException({
         code: 'DISPUTE_WINDOW_NOT_OPEN',
