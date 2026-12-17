@@ -1,4 +1,9 @@
-import { HttpException, HttpStatus } from '@nestjs/common';
+import {
+  HttpException,
+  HttpStatus,
+  BadRequestException,
+  PayloadTooLargeException,
+} from '@nestjs/common';
 import { HttpExceptionFilter } from './http-exception.filter';
 
 function buildMockResponse() {
@@ -97,5 +102,42 @@ describe('HttpExceptionFilter', () => {
     const body = response.json.mock.calls[0][0] as Record<string, unknown>;
     expect(body).toHaveProperty('path');
     expect(body).toHaveProperty('timestamp');
+  });
+
+  it('normalizes payload-too-large exceptions to the shared 413 response', () => {
+    const response = buildMockResponse();
+    const host = buildMockHost(
+      buildMockRequest('POST', '/v1/documents'),
+      response,
+    );
+
+    filter.catch(new PayloadTooLargeException(), host);
+
+    expect(response.status).toHaveBeenCalledWith(413);
+    expect(response.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 413,
+        error: 'PAYLOAD_TOO_LARGE',
+        path: '/v1/documents',
+      }),
+    );
+  });
+
+  it('normalizes Multer field overflow transformed to BadRequestException', () => {
+    const response = buildMockResponse();
+    const host = buildMockHost(
+      buildMockRequest('POST', '/v1/upload'),
+      response,
+    );
+
+    filter.catch(new BadRequestException('Field value too long'), host);
+
+    expect(response.status).toHaveBeenCalledWith(413);
+    expect(response.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 413,
+        error: 'PAYLOAD_TOO_LARGE',
+      }),
+    );
   });
 });

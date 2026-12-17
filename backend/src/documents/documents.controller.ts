@@ -22,7 +22,7 @@ import {
   ApiConsumes,
   ApiBody,
 } from '@nestjs/swagger';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { limitedFileInterceptor } from '../common/http/body-limits';
 import { AuthGuard } from '@nestjs/passport';
 import { DocumentsService } from './documents.service';
 import { SignatureRequestService } from './signature-request.service';
@@ -135,7 +135,7 @@ export class DocumentsController {
   @Post()
   @Throttle({ default: { limit: 20, ttl: 60000 } })
   @UseGuards(AuthGuard('jwt'))
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(limitedFileInterceptor('file'))
   @ApiOperation({
     summary: 'Upload a trade document (PDF/PNG/JPEG, max 10 MB)',
   })
@@ -174,9 +174,13 @@ export class DocumentsController {
     description: 'Document uploaded to IPFS and anchored on Stellar',
   })
   @ApiResponse({
+    status: 413,
+    description: 'Upload exceeds the configured limit',
+  })
+  @ApiResponse({
     status: 400,
     description:
-      'Missing file, unsupported type, dangerous extension, or file too large',
+      'Missing file, unsupported type, or dangerous extension',
   })
   @ApiResponse({ status: 422, description: 'Virus detected' })
   @ApiResponse({ status: 503, description: 'Malware scanner unavailable' })
@@ -198,11 +202,6 @@ export class DocumentsController {
     @Request() req: AuthRequest,
   ) {
     if (!file) throw new BadRequestException('File is required');
-
-    // ── 1. Size guard ────────────────────────────────────────────────────────
-    if (file.size > 10 * 1024 * 1024) {
-      throw new BadRequestException('File exceeds 10 MB limit');
-    }
 
     // ── 2. MIME-type allow-list ──────────────────────────────────────────────
     if (!ALLOWED_MIME_TYPES.has(file.mimetype)) {
@@ -277,7 +276,7 @@ export class DocumentsController {
   @Post('upload-chunk')
   @Throttle({ default: { limit: 100, ttl: 60000 } })
   @UseGuards(AuthGuard('jwt'))
-  @UseInterceptors(FileInterceptor('chunk'))
+  @UseInterceptors(limitedFileInterceptor('chunk', 5 * 1024 * 1024))
   @ApiOperation({
     summary: 'Upload a single chunk of a large file (max 5 MB per chunk)',
   })
@@ -305,14 +304,15 @@ export class DocumentsController {
   })
   @ApiResponse({ status: 201, description: 'Chunk received' })
   @ApiResponse({ status: 400, description: 'Invalid chunk' })
+  @ApiResponse({
+    status: 413,
+    description: 'Chunk exceeds the configured limit',
+  })
   async uploadChunk(
     @UploadedFile() file: Express.Multer.File,
     @Body() dto: UploadChunkDto,
   ) {
     if (!file) throw new BadRequestException('Chunk file is required');
-    if (file.size > 5 * 1024 * 1024)
-      throw new BadRequestException('Chunk exceeds 5 MB limit');
-
     const { fileId, chunkIndex, totalChunks } = dto;
 
     const result = this.documentsService.recordChunk(

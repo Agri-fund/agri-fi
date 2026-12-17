@@ -13,7 +13,7 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { limitedFileInterceptor } from '../common/http/body-limits';
 import { AuthGuard } from '@nestjs/passport';
 import {
   ApiBearerAuth,
@@ -105,7 +105,7 @@ export class DisputesController {
 
   @Post(':id/evidence')
   @Roles('investor', 'farmer', 'trader', 'admin', 'compliance_officer')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(limitedFileInterceptor('file'))
   @HttpCode(HttpStatus.CREATED)
   @ApiConsumes('multipart/form-data')
   @ApiOperation({
@@ -129,6 +129,10 @@ export class DisputesController {
     status: 201,
     description: 'Evidence uploaded and attached to dispute',
     type: DisputeResponseDto,
+  })
+  @ApiResponse({
+    status: 413,
+    description: 'Upload exceeds the configured limit',
   })
   async uploadEvidence(
     @Param('id', ParseUUIDPipe) id: string,

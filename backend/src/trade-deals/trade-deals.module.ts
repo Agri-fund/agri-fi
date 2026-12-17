@@ -3,7 +3,10 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { CacheModule } from '@nestjs/cache-manager';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { HttpModule } from '@nestjs/axios';
-import { makeGaugeProvider } from '@willsoto/nestjs-prometheus';
+import {
+  makeCounterProvider,
+  makeGaugeProvider,
+} from '@willsoto/nestjs-prometheus';
 import { TradeDealsController } from './trade-deals.controller';
 import { TradeDealsService } from './trade-deals.service';
 import { DealCoFarmersService } from './deal-co-farmers.service';
@@ -39,13 +42,12 @@ import { SorobanModule } from '../soroban/soroban.module';
 import { WebhooksModule } from '../webhooks/webhooks.module';
 import { SystemAuditLog } from '../audit/entities/system-audit-log.entity';
 import { redisCacheStore } from '../config/redis-cache.store';
+import { DEALS_CACHE_TTL_MS } from './marketplace-response-cache';
 
 /**
  * Default TTL for the active-deals marketplace listing cache (30 seconds).
  * Keeps the API snappy while allowing changes to be visible within half a minute.
  */
-const DEALS_CACHE_TTL_MS = 30_000;
-
 @Module({
   imports: [
     TypeOrmModule.forFeature([
@@ -101,6 +103,11 @@ const DEALS_CACHE_TTL_MS = 30_000;
   ],
   controllers: [TradeDealsController],
   providers: [
+    makeCounterProvider({
+      name: 'marketplace_cache_requests_total',
+      help: 'Marketplace response cache requests by outcome.',
+      labelNames: ['result'],
+    }),
     TradeDealsService,
     DealCoFarmersService,
     DealDeploymentService,

@@ -13,7 +13,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { limitedFileInterceptor } from '../common/http/body-limits';
 import { RolesGuard } from '../common/guards';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { DocumentVersionsService } from './document-versions.service';
@@ -33,7 +33,7 @@ export class DocumentVersionsController {
   }
 
   @Post()
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } }))
+  @UseInterceptors(limitedFileInterceptor('file'))
   upload(
     @Param('documentId', ParseUUIDPipe) documentId: string,
     @UploadedFile() file: { buffer: Buffer; mimetype: string; size: number },

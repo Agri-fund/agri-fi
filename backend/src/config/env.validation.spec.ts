@@ -143,4 +143,33 @@ describe('validateEnvironment', () => {
       }),
     ).toThrow();
   });
+
+  it('validates configurable HTTP body limits and webhook-to-JSON bounds', () => {
+    expect(validateEnvironment({ ...required })).toMatchObject({
+      HTTP_JSON_BODY_LIMIT_BYTES: 1_048_576,
+      HTTP_WEBHOOK_BODY_LIMIT_BYTES: 262_144,
+      HTTP_MULTIPART_FILE_LIMIT_BYTES: 10_485_760,
+    });
+
+    expect(
+      validateEnvironment({
+        ...required,
+        HTTP_JSON_BODY_LIMIT_BYTES: '4096',
+        HTTP_WEBHOOK_BODY_LIMIT_BYTES: '2048',
+        HTTP_MULTIPART_FILE_LIMIT_BYTES: '8192',
+      }),
+    ).toMatchObject({
+      HTTP_JSON_BODY_LIMIT_BYTES: 4096,
+      HTTP_WEBHOOK_BODY_LIMIT_BYTES: 2048,
+      HTTP_MULTIPART_FILE_LIMIT_BYTES: 8192,
+    });
+
+    expect(() =>
+      validateEnvironment({
+        ...required,
+        HTTP_JSON_BODY_LIMIT_BYTES: 1024,
+        HTTP_WEBHOOK_BODY_LIMIT_BYTES: 2048,
+      }),
+    ).toThrow(ConfigValidationError);
+  });
 });
