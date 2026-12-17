@@ -13,6 +13,11 @@ import {
   DealHealthAlert,
   DealHealthAlertType,
 } from './entities/deal-health-alert.entity';
+import {
+  getDateOnlyString,
+  dateOnlyToUtcEndOfDay,
+  daysUntilDateOnly,
+} from '../common/date-utils';
 
 /** Thresholds for warning triggers */
 const FUNDING_LOW_THRESHOLD = 30;
@@ -111,22 +116,25 @@ export class DealHealthMonitorService {
   async checkShipmentOverdue(deal: TradeDeal): Promise<void> {
     if (deal.status !== 'funded') return;
 
-    const deliveryDate = new Date(deal.deliveryDate);
+    // Convert delivery_date (DATE column) to end of day UTC for consistent comparison.
+    // A shipment is overdue if the current time exceeds the end of the delivery date.
+    const deliveryDateStr = getDateOnlyString(deal.deliveryDate);
+    const deliveryDayEnd = dateOnlyToUtcEndOfDay(deliveryDateStr);
     const overdueThreshold = new Date();
     overdueThreshold.setHours(
       overdueThreshold.getHours() - SHIPMENT_OVERDUE_HOURS,
     );
 
-    if (deliveryDate < overdueThreshold) {
+    if (deliveryDayEnd < overdueThreshold) {
       const overdueHours = Math.floor(
-        (Date.now() - deliveryDate.getTime()) / (1000 * 60 * 60),
+        (Date.now() - deliveryDayEnd.getTime()) / (1000 * 60 * 60),
       );
 
       await this.fireAlert(
         deal,
         'shipment_overdue',
-        `Deal ${deal.tokenSymbol} shipment is ${overdueHours} hours overdue (delivery date: ${deliveryDate.toISOString().split('T')[0]}).`,
-        { deliveryDate: deliveryDate.toISOString(), overdueHours },
+        `Deal ${deal.tokenSymbol} shipment is ${overdueHours} hours overdue (delivery date: ${deliveryDateStr}).`,
+        { deliveryDate: deliveryDateStr, overdueHours },
       );
     } else {
       await this.resolveAlert(deal.id, 'shipment_overdue');
@@ -322,10 +330,8 @@ export class DealHealthMonitorService {
   }
 
   private getDaysUntilDelivery(deal: TradeDeal): number {
-    const deliveryDate = new Date(deal.deliveryDate);
-    const now = new Date();
-    return Math.ceil(
-      (deliveryDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24),
-    );
+    // Convert delivery_date (DATE column) to calculate days until delivery.
+    const deliveryDateStr = getDateOnlyString(deal.deliveryDate);
+    return daysUntilDateOnly(deliveryDateStr);
   }
 }

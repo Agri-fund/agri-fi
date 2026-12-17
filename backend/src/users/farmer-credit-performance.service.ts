@@ -3,18 +3,23 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { In, MoreThanOrEqual, Repository } from 'typeorm';
 import { User } from '../auth/entities/user.entity';
 import { KycSubmission } from '../auth/entities/kyc-submission.entity';
-import { TradeDeal, TradeDealStatus } from '../trade-deals/entities/trade-deal.entity';
+import {
+  TradeDeal,
+  TradeDealStatus,
+} from '../trade-deals/entities/trade-deal.entity';
 import { Document } from '../trade-deals/entities/document.entity';
 import { ShipmentMilestone } from '../shipments/entities/shipment-milestone.entity';
 import { MilestoneVerification } from '../shipments/entities/milestone-verification.entity';
 import { PaymentDistribution } from '../escrow/entities/payment-distribution.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { FarmerCreditScoreHistory } from './entities/farmer-credit-score-history.entity';
-import {
-  CreditScoreTier,
-  ScoreFactorsInput,
-} from './credit-score.model';
+import { CreditScoreTier, ScoreFactorsInput } from './credit-score.model';
 import { FarmerCreditScoringService } from './farmer-credit-scoring.service';
+import {
+  getDateOnlyString,
+  dateOnlyToUtcEndOfDay,
+  isOnOrBeforeDateOnly,
+} from '../common/date-utils';
 
 /** Deal statuses that mean the deal has reached a final outcome. */
 const CLOSED_DEAL_STATUSES: TradeDealStatus[] = [
@@ -131,10 +136,14 @@ export class FarmerCreditPerformanceService {
     const dealIds = deals.map((deal) => deal.id);
 
     const milestones = dealIds.length
-      ? await this.milestoneRepository.find({ where: { tradeDealId: In(dealIds) } })
+      ? await this.milestoneRepository.find({
+          where: { tradeDealId: In(dealIds) },
+        })
       : [];
     const documents = dealIds.length
-      ? await this.documentRepository.find({ where: { tradeDealId: In(dealIds) } })
+      ? await this.documentRepository.find({
+          where: { tradeDealId: In(dealIds) },
+        })
       : [];
     const payments = dealIds.length
       ? await this.paymentDistributionRepository.find({
@@ -176,10 +185,16 @@ export class FarmerCreditPerformanceService {
 
     const previousScore = user.creditScore ?? null;
     const previousTier =
-      previousScore === null ? null : this.scoringService.deriveScoreTier(previousScore);
+      previousScore === null
+        ? null
+        : this.scoringService.deriveScoreTier(previousScore);
 
     const factors = await this.deriveFactors(userId);
-    const { score } = await this.scoringService.computeScore(userId, reason, factors);
+    const { score } = await this.scoringService.computeScore(
+      userId,
+      reason,
+      factors,
+    );
     const tier = this.scoringService.deriveScoreTier(score);
 
     const scoreChanged = previousScore !== null && previousScore !== score;
@@ -268,7 +283,9 @@ export class FarmerCreditPerformanceService {
       // The farmer is compared against the *other* farmers in their
       // region, so they are not part of their own peer set.
       .filter((peer) => peer.id !== userId)
-      .filter((peer) => peer.creditScore !== null && peer.creditScore !== undefined)
+      .filter(
+        (peer) => peer.creditScore !== null && peer.creditScore !== undefined,
+      )
       .map((peer) => peer.creditScore as number)
       .sort((a, b) => a - b);
 
@@ -285,7 +302,9 @@ export class FarmerCreditPerformanceService {
     const score = user.creditScore ?? null;
     const averageScore =
       scored.length > 0
-        ? Math.round(scored.reduce((sum, value) => sum + value, 0) / scored.length)
+        ? Math.round(
+            scored.reduce((sum, value) => sum + value, 0) / scored.length,
+          )
         : 0;
     const medianScore =
       scored.length === 0
@@ -299,7 +318,9 @@ export class FarmerCreditPerformanceService {
       score === null || scored.length === 0
         ? 0
         : Math.round(
-            (scored.filter((peerScore) => peerScore <= score).length / scored.length) * 100,
+            (scored.filter((peerScore) => peerScore <= score).length /
+              scored.length) *
+              100,
           );
 
     return {
@@ -375,7 +396,12 @@ export class FarmerCreditPerformanceService {
         farmerCreditScore: score,
         farmerCreditTier: tier,
         maxDealSizeUsdc,
-        rationale: this.buildRationale(tier, score, totalValue, maxDealSizeUsdc),
+        rationale: this.buildRationale(
+          tier,
+          score,
+          totalValue,
+          maxDealSizeUsdc,
+        ),
       });
     }
 
@@ -460,13 +486,16 @@ export class FarmerCreditPerformanceService {
       if (!finalMilestone) continue;
 
       measurable += 1;
-      // The delivery date is a calendar day, so anything recorded on that
-      // day still counts as on time.
-      const endOfDeliveryDay = new Date(deal.deliveryDate);
-      endOfDeliveryDay.setHours(23, 59, 59, 999);
+      // The delivery date is a calendar day (DATE column, stored as YYYY-MM-DD),
+      // so anything recorded on that day still counts as on time.
+      // Convert to UTC end of day for consistent comparison.
+      const deliveryDateStr = getDateOnlyString(deal.deliveryDate);
 
       if (
-        new Date(finalMilestone.recordedAt).getTime() <= endOfDeliveryDay.getTime()
+        isOnOrBeforeDateOnly(
+          new Date(finalMilestone.recordedAt),
+          deliveryDateStr,
+        )
       ) {
         onTime += 1;
       }
@@ -478,10 +507,14 @@ export class FarmerCreditPerformanceService {
 
   /** Share of closed deals that reached settlement. */
   private measureDealCompletion(deals: TradeDeal[]): number {
-    const closed = deals.filter((deal) => CLOSED_DEAL_STATUSES.includes(deal.status));
+    const closed = deals.filter((deal) =>
+      CLOSED_DEAL_STATUSES.includes(deal.status),
+    );
     if (closed.length === 0) return 0.5;
 
-    const completed = closed.filter((deal) => deal.status === 'completed').length;
+    const completed = closed.filter(
+      (deal) => deal.status === 'completed',
+    ).length;
     return completed / closed.length;
   }
 
@@ -499,7 +532,9 @@ export class FarmerCreditPerformanceService {
     payments: PaymentDistribution[],
   ): number {
     const counted = deals.filter(
-      (deal) => CLOSED_DEAL_STATUSES.includes(deal.status) && deal.status !== 'canceled',
+      (deal) =>
+        CLOSED_DEAL_STATUSES.includes(deal.status) &&
+        deal.status !== 'canceled',
     );
     const obligations = counted.length + payments.length;
     if (obligations === 0) return 0.5;
