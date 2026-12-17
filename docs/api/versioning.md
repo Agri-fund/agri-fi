@@ -26,6 +26,14 @@ The following changes require a new major version:
 - changing the meaning, type, format, or unit of an existing field; and
 - changing pagination, ordering, idempotency, rate-limit, or asynchronous-processing behavior in a way clients must handle differently.
 
+Response optionality is part of the v1 contract: absent optional object
+properties and missing optional relations are omitted, nullable properties
+retain an explicit `null`, and present collection properties remain arrays
+(an empty collection is `[]`). Changing
+an existing field between omitted and `null`, removing/renaming it, or changing
+its type is breaking. Such a change requires explicit API-owner/versioning
+approval and a versioned contract; it must not be made silently in v1.
+
 For every API pull request, generate the version's OpenAPI specification and compare it with the baseline in CI. The OpenAPI diff must show only additive changes for a v1 change. Any detected breaking change must link to the related issue and be delivered through a proposed v2 contract instead of silently changing v1.
 
 ## Deprecation and Sunset

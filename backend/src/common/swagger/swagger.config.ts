@@ -12,6 +12,7 @@ export function buildOpenApiConfig(): DocumentBuilder {
     .setDescription(
       'REST API for the Agri-Fi agricultural trade finance platform. ' +
         'Farmers list produce, traders create deals, investors fund them via Stellar escrow. ' +
+        'Response contract: undefined optional object properties and missing optional relations are omitted, explicit null values are retained, and present collection properties are arrays (including empty arrays). JSON request bodies are limited to 1 MiB, webhook bodies to 256 KiB, and multipart files to 10 MiB by default; oversized payloads return HTTP 413 with statusCode, error=PAYLOAD_TOO_LARGE, message, path, and timestamp. Limits are configurable with HTTP_JSON_BODY_LIMIT_BYTES, HTTP_WEBHOOK_BODY_LIMIT_BYTES, and HTTP_MULTIPART_FILE_LIMIT_BYTES. ' +
         'See [Webhooks & API Keys Getting Started](docs/webhooks/getting-started.md) for partner integrations.',
     )
     .setVersion('1.0')

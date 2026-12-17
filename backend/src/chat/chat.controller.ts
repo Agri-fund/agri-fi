@@ -12,7 +12,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { limitedFileInterceptor } from '../common/http/body-limits';
 import { ApiBearerAuth, ApiConsumes, ApiTags } from '@nestjs/swagger';
 import { Request as ExpressRequest, Response } from 'express';
 import { ChatService, CreateConversationInput } from './chat.service';
@@ -100,9 +100,7 @@ export class ChatController {
   }
 
   @Post('conversations/:id/attachments')
-  @UseInterceptors(
-    FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } }),
-  )
+  @UseInterceptors(limitedFileInterceptor('file'))
   @ApiConsumes('multipart/form-data')
   uploadAttachment(
     @Request() req: ChatRequest,

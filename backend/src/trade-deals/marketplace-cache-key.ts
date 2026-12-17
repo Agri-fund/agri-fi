@@ -20,5 +20,9 @@ export function viewerIdOf(req?: Request): string | undefined {
  */
 export function marketplaceCacheKey(context: ExecutionContext): string {
   const req = context.switchToHttp().getRequest<Request>();
+  return marketplaceCacheKeyForRequest(req);
+}
+
+export function marketplaceCacheKeyForRequest(req: Request): string {
   return `${req.url}|viewer:${viewerIdOf(req) ?? 'anon'}`;
 }

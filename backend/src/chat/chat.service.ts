@@ -5,9 +5,11 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  PayloadTooLargeException,
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { getHttpBodyLimits } from '../common/http/body-limits';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, ILike, Repository } from 'typeorm';
 import { EventEmitter } from 'events';
@@ -37,7 +39,6 @@ const ALLOWED_ATTACHMENT_TYPES = new Set([
   'image/jpeg',
   'text/plain',
 ]);
-const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024;
 const MAX_MESSAGE_LENGTH = 8_000;
 const MAX_SEARCH_SCAN = 10_000;
 
@@ -406,12 +407,12 @@ export class ChatService {
     userId: string,
     file?: Express.Multer.File,
   ) {
+    if (file && file.size > getHttpBodyLimits().multipartFileBytes) {
+      throw new PayloadTooLargeException();
+    }
     const conversation = await this.getConversation(conversationId, userId);
     if (!file?.buffer?.length)
       throw new BadRequestException('File is required');
-    if (file.size > MAX_ATTACHMENT_SIZE) {
-      throw new BadRequestException('File exceeds 10 MB limit');
-    }
     if (!ALLOWED_ATTACHMENT_TYPES.has(file.mimetype)) {
       throw new BadRequestException(
         'Only PDF, PNG, JPEG, and plain text files are allowed',

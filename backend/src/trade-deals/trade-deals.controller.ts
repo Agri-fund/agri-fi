@@ -8,19 +8,17 @@ import {
   Query,
   Body,
   UseGuards,
-  UseInterceptors,
   Request,
   HttpCode,
   Inject,
+  Logger,
   Optional,
 } from '@nestjs/common';
-import {
-  CACHE_MANAGER,
-  CacheInterceptor,
-  CacheKey,
-  CacheTTL,
-} from '@nestjs/cache-manager';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
+import type { Request as ExpressRequest } from 'express';
+import { InjectMetric } from '@willsoto/nestjs-prometheus';
+import type { Counter } from 'prom-client';
 import {
   ApiTags,
   ApiOperation,
@@ -59,7 +57,14 @@ import { TradeDealAccessRequest, TradeDealsGuard } from './trade-deals.guard';
 import { EsgScoringService, EsgQuestionnaireDto } from './esg-scoring.service';
 import { DealHealthService } from './deal-health.service';
 import { RiskScoringService } from './risk-scoring.service';
-import { marketplaceCacheKey, viewerIdOf } from './marketplace-cache-key';
+import {
+  marketplaceCacheKeyForRequest,
+  viewerIdOf,
+} from './marketplace-cache-key';
+import {
+  DEALS_CACHE_TTL_MS,
+  MarketplaceResponseCache,
+} from './marketplace-response-cache';
 
 interface AuthRequest extends Request {
   user: User;
@@ -68,6 +73,9 @@ interface AuthRequest extends Request {
 @ApiTags('trade-deals')
 @Controller({ version: '1', path: 'trade-deals' })
 export class TradeDealsController {
+  private readonly logger = new Logger(TradeDealsController.name);
+  private readonly marketplaceResponseCache: MarketplaceResponseCache;
+
   constructor(
     private readonly tradeDealsService: TradeDealsService,
     private readonly dealCoFarmersService: DealCoFarmersService,
@@ -79,8 +87,23 @@ export class TradeDealsController {
     private readonly dealSuggestionsService: DealSuggestionsService,
     @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
     @Optional()
+    @InjectMetric('marketplace_cache_requests_total')
+    private readonly marketplaceCacheRequests?: Counter<string>,
+    @Optional()
     private readonly priceNegotiationsService?: PriceNegotiationsService,
-  ) {}
+  ) {
+    this.marketplaceResponseCache = new MarketplaceResponseCache(
+      this.cacheManager,
+      (result) => this.marketplaceCacheRequests?.labels(result).inc(),
+      (error) =>
+        this.logger.warn(
+          `Marketplace cache unavailable; using database result: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+      DEALS_CACHE_TTL_MS,
+    );
+  }
 
   @Post()
   @UseGuards(AuthGuard('jwt'), RolesGuard, KycGuard)
@@ -406,13 +429,10 @@ export class TradeDealsController {
   @Get()
   @Throttle({ marketplace: { limit: 60, ttl: 60000 } })
   @UseGuards(OptionalJwtGuard)
-  @UseInterceptors(CacheInterceptor)
-  @CacheTTL(30000)
-  @CacheKey(marketplaceCacheKey)
   @ApiOperation({
     summary: 'List open trade deals (marketplace)',
     description:
-      'Send an access token to have each row carry the `watched` flag from #1003. The listing is cached per viewer.',
+      'Send an access token to have each row carry the `watched` flag from #1003. The listing is cached per viewer; concurrent cache misses are coalesced per API replica.',
   })
   @ApiBearerAuth('jwt')
   @ApiQuery({ name: 'commodity', required: false, example: 'Cocoa' })
@@ -435,40 +455,49 @@ export class TradeDealsController {
   @ApiResponse({ status: 200, description: 'Paginated list of open deals' })
   async findOpen(
     @Query() query: Record<string, string | undefined> = {},
-    @Request() req: Request,
+    @Request() req: ExpressRequest,
   ): Promise<{ data: any[]; total: number; page: number; limit: number }> {
-    const viewerId = viewerIdOf(req);
-    const result = await this.tradeDealsService.findOpen({
-      viewerId,
-      commodity: query.commodity,
-      country: query.country,
-      region: query.region,
-      minAmount: query.minAmount ? Number(query.minAmount) : undefined,
-      maxAmount: query.maxAmount ? Number(query.maxAmount) : undefined,
-      minRoi: query.minRoi ? Number(query.minRoi) : undefined,
-      maxRoi: query.maxRoi ? Number(query.maxRoi) : undefined,
-      duration: query.duration as any,
-      riskRating: query.riskRating as any,
-      minEsgScore: query.minEsgScore ? Number(query.minEsgScore) : undefined,
-      esgRating: query.esgRating,
-      status: query.status as any,
-      sortBy: query.sortBy as any,
-      q: query.q,
-      ids: query.ids
-        ?.split(',')
-        .map((id) => id.trim())
-        .filter(Boolean),
-      page: query.page ? parseInt(query.page, 10) : undefined,
-      limit: query.limit ? parseInt(query.limit, 10) : undefined,
-    });
-    if (!viewerId && Array.isArray(result.data)) {
-      result.data = result.data.map((deal) => {
-        if (!deal || typeof deal !== 'object') return deal;
-        const { issuer_public_key, escrow_account, metadata, ...safe } = deal as Record<string, any>;
-        return safe;
+    return this.marketplaceResponseCache.getOrLoad(
+      marketplaceCacheKeyForRequest(req),
+      async () => {
+        const viewerId = viewerIdOf(req);
+        const result = await this.tradeDealsService.findOpen({
+          viewerId,
+          commodity: query.commodity,
+          country: query.country,
+          region: query.region,
+          minAmount: query.minAmount ? Number(query.minAmount) : undefined,
+          maxAmount: query.maxAmount ? Number(query.maxAmount) : undefined,
+          minRoi: query.minRoi ? Number(query.minRoi) : undefined,
+          maxRoi: query.maxRoi ? Number(query.maxRoi) : undefined,
+          duration: query.duration as any,
+          riskRating: query.riskRating as any,
+          minEsgScore: query.minEsgScore
+            ? Number(query.minEsgScore)
+            : undefined,
+          esgRating: query.esgRating,
+          status: query.status as any,
+          sortBy: query.sortBy as any,
+          q: query.q,
+          ids: query.ids
+            ?.split(',')
+            .map((id) => id.trim())
+            .filter(Boolean),
+          page: query.page ? parseInt(query.page, 10) : undefined,
+          limit: query.limit ? parseInt(query.limit, 10) : undefined,
+        });
+        if (!viewerId && Array.isArray(result.data)) {
+          result.data = result.data.map((deal) => {
+            if (!deal || typeof deal !== 'object') return deal;
+            const safe = { ...(deal as Record<string, any>) };
+            delete safe.issuer_public_key;
+            delete safe.escrow_account;
+            delete safe.metadata;
+            return safe;
+          });
+        }
+        return result;
       });
-    }
-    return result;
   }
 
   @Get(':id')

@@ -7,6 +7,10 @@ import {
   ValidationError,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import {
+  isPayloadTooLargeError,
+  sendPayloadTooLarge,
+} from '../http/body-limits';
 
 const IS_PROD = process.env.NODE_ENV === 'production';
 
@@ -37,9 +41,17 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const request = ctx.getRequest<Request>();
 
     const isHttpException = exception instanceof HttpException;
-    const status = isHttpException
-      ? exception.getStatus()
-      : HttpStatus.INTERNAL_SERVER_ERROR;
+    const isPayloadTooLarge = isPayloadTooLargeError(exception);
+    const status = isPayloadTooLarge
+      ? HttpStatus.PAYLOAD_TOO_LARGE
+      : isHttpException
+        ? exception.getStatus()
+        : HttpStatus.INTERNAL_SERVER_ERROR;
+
+    if (isPayloadTooLarge || status === HttpStatus.PAYLOAD_TOO_LARGE) {
+      sendPayloadTooLarge(request, response);
+      return;
+    }
 
     const isServerError = status >= 500;
 

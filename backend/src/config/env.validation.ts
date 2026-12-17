@@ -35,6 +35,21 @@ export const envValidationSchema = Joi.object({
   DATABASE_HEALTH_CHECK_INTERVAL_MS: Joi.number().integer().positive(),
   DATABASE_CONNECTION_LEAK_THRESHOLD_MS: Joi.number().integer().positive(),
   DATABASE_STATEMENT_TIMEOUT_MS: Joi.number().integer().positive(),
+  HTTP_JSON_BODY_LIMIT_BYTES: Joi.number()
+    .integer()
+    .min(1)
+    .max(10_485_760)
+    .default(1_048_576),
+  HTTP_WEBHOOK_BODY_LIMIT_BYTES: Joi.number()
+    .integer()
+    .min(1)
+    .max(Joi.ref('HTTP_JSON_BODY_LIMIT_BYTES'))
+    .default(262_144),
+  HTTP_MULTIPART_FILE_LIMIT_BYTES: Joi.number()
+    .integer()
+    .min(1)
+    .max(104_857_600)
+    .default(10_485_760),
   RABBITMQ_VHOST: Joi.string()
     .trim()
     .pattern(/^\//)
@@ -42,37 +57,46 @@ export const envValidationSchema = Joi.object({
     .messages({
       'string.pattern.base': 'RABBITMQ_VHOST must start with "/"',
     }),
-    PQC_ENABLED: Joi.boolean().truthy('true').falsy('false').default(false),
-    PQC_KEM_ALGORITHM: Joi.string()
-      .trim()
-      .valid('ML-KEM-768', 'ML-KEM-1024')
-      .default('ML-KEM-768'),
-    PQC_SIGNATURE_ALGORITHM: Joi.string()
-      .trim()
-      .valid('ML-DSA-65', 'ML-DSA-87')
-      .default('ML-DSA-65'),
-    PQC_HYBRID_MODE: Joi.boolean().truthy('true').falsy('false').default(true),
-    PQC_FALLBACK_TO_CLASSICAL: Joi.boolean()
-      .truthy('true')
-      .falsy('false')
-      .default(false),
-    PQC_KEY_ROTATION_DAYS: Joi.number().integer().positive().default(90),
-    PQC_KEY_STORE_PATH: Joi.string().trim().when('PQC_ENABLED', {
-      is: true,
-      then: Joi.required(),
-      otherwise: Joi.optional(),
-    }),
-    ESCROW_BATCH_SIZE: Joi.number().integer().min(1).max(95).default(95),
-    SENSOR_TEMP_MIN: Joi.number().default(-5),
-    SENSOR_TEMP_MAX: Joi.number().default(45),
-    SENSOR_HUMIDITY_MIN: Joi.number().default(20),
-    SENSOR_HUMIDITY_MAX: Joi.number().default(85),
-    SENSOR_CO2_MIN: Joi.number().default(350),
-    SENSOR_CO2_MAX: Joi.number().default(2500),
-    SENSOR_VIBRATION_MIN: Joi.number().default(0),
-    SENSOR_VIBRATION_MAX: Joi.number().default(10),
+  CLAM_SCAN_ENABLED: Joi.when('NODE_ENV', {
+    is: 'production',
+    then: Joi.boolean().truthy('true').valid(true).required(),
+    otherwise: Joi.boolean().truthy('true').falsy('false').default(true),
+  }),
+  PQC_ENABLED: Joi.boolean().truthy('true').falsy('false').default(false),
+  PQC_KEM_ALGORITHM: Joi.string()
+    .trim()
+    .valid('ML-KEM-768', 'ML-KEM-1024')
+    .default('ML-KEM-768'),
+  PQC_SIGNATURE_ALGORITHM: Joi.string()
+    .trim()
+    .valid('ML-DSA-65', 'ML-DSA-87')
+    .default('ML-DSA-65'),
+  PQC_HYBRID_MODE: Joi.boolean().truthy('true').falsy('false').default(true),
+  PQC_FALLBACK_TO_CLASSICAL: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  PQC_KEY_ROTATION_DAYS: Joi.number().integer().positive().default(90),
+  PQC_KEY_STORE_PATH: Joi.string().trim().when('PQC_ENABLED', {
+    is: true,
+    then: Joi.required(),
+    otherwise: Joi.optional(),
+  }),
+  ESCROW_BATCH_SIZE: Joi.number().integer().min(1).max(95).default(95),
+  SENSOR_TEMP_MIN: Joi.number().default(-5),
+  SENSOR_TEMP_MAX: Joi.number().default(45),
+  SENSOR_HUMIDITY_MIN: Joi.number().default(20),
+  SENSOR_HUMIDITY_MAX: Joi.number().default(85),
+  SENSOR_CO2_MIN: Joi.number().default(350),
+  SENSOR_CO2_MAX: Joi.number().default(2500),
+  SENSOR_VIBRATION_MIN: Joi.number().default(0),
+  SENSOR_VIBRATION_MAX: Joi.number().default(10),
+}).unknown(true); // Allow other env vars that aren't validated
 
-  }).unknown(true); // Allow other env vars that aren't validated
+export const validateEnvironment = (config: Record<string, unknown>) => {
+  const { error, value } = envValidationSchema.validate(config, {
+    abortEarly: false,
+  });
 
   const errors: string[] = [];
   const invalidKeys = new Set<string>();

@@ -49,4 +49,17 @@ describe('JsonBigIntInterceptor', () => {
     expect(typeof (result as { count: unknown }).count).toBe('number');
     expect(typeof (result as { price: unknown }).price).toBe('number');
   });
+
+  it('omits missing relation fields, preserves nullable values and empty arrays', async () => {
+    const result = await intercept({
+      milestones: [],
+      documents: undefined,
+      nullableDescription: null,
+    });
+
+    expect(JSON.parse(JSON.stringify(result))).toEqual({
+      milestones: [],
+      nullableDescription: null,
+    });
+  });
 });

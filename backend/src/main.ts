@@ -12,6 +12,8 @@ if (!(BigInt.prototype as any).toJSON) {
 
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { json, urlencoded } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
 import {
   ValidationPipe,
@@ -31,6 +33,11 @@ import { VersionInterceptor } from './common/interceptors/version.interceptor';
 import { ClsService } from 'nestjs-cls';
 import * as cookieParser from 'cookie-parser';
 import * as csrf from 'csurf';
+import {
+  bodyParserErrorHandler,
+  captureRawBodyAndEnforceWebhookLimit,
+  getHttpBodyLimits,
+} from './common/http/body-limits';
 
 async function bootstrap() {
   await injectApplicationSecrets();
@@ -38,13 +45,14 @@ async function bootstrap() {
   // therefore any instrumented request handling) starts.
   startTracing();
 
-  // rawBody: true preserves the unparsed request buffer on req.rawBody,
-  // which is required by WebhookSignatureGuard for HMAC verification.
+  // The parser verify hook below preserves the raw request buffer on
+  // req.rawBody, which is required by WebhookSignatureGuard for HMAC verification.
   //
   // bufferLogs: true — buffer bootstrap log lines until the Pino logger is
   // wired up, ensuring early startup messages are also structured JSON.
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     rawBody: true,
+    bodyParser: false,
     bufferLogs: true,
   });
 
@@ -94,6 +102,29 @@ async function bootstrap() {
     }
     next();
   });
+
+  const bodyLimits = getHttpBodyLimits();
+  app.use(
+    json({
+      limit: bodyLimits.jsonBytes,
+      verify: captureRawBodyAndEnforceWebhookLimit(bodyLimits),
+    }),
+  );
+  app.use(
+    urlencoded({
+      extended: true,
+      limit: bodyLimits.jsonBytes,
+      verify: captureRawBodyAndEnforceWebhookLimit(bodyLimits),
+    }),
+  );
+  app.use(
+    (
+      error: unknown,
+      request: Request,
+      response: Response,
+      next: NextFunction,
+    ) => bodyParserErrorHandler(error, request, response, next),
+  );
 
   app.use(applySecurityHeaders);
 
