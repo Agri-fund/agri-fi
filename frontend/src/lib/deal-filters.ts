@@ -66,25 +66,52 @@ function num(raw: string | null, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function isValidCommodity(c: string): boolean {
+  return COMMODITIES.includes(c as any);
+}
+
+function isValidDuration(d: string): boolean {
+  return DURATION_OPTIONS.includes(d as any);
+}
+
+function isValidRiskRating(r: string): boolean {
+  return RISK_OPTIONS.includes(r as any);
+}
+
+function isValidStatus(s: string): boolean {
+  return STATUS_OPTIONS.includes(s as any);
+}
+
+function isValidSortBy(s: string): boolean {
+  return SORT_OPTIONS.some((opt) => opt.value === s);
+}
+
 export function parseFilters(params: URLSearchParams): Filters {
+  const rawCommodities =
+    params
+      .get("commodity")
+      ?.split(",")
+      .map((c) => c.trim())
+      .filter(Boolean) ?? [];
+
+  const duration = params.get("duration") ?? "";
+  const riskRating = params.get("riskRating") ?? "";
+  const status = params.get("status") ?? "";
+  const sortBy = params.get("sortBy") ?? DEFAULT_FILTERS.sortBy;
+
   return {
     q: params.get("q") ?? "",
-    commodity:
-      params
-        .get("commodity")
-        ?.split(",")
-        .map((c) => c.trim())
-        .filter(Boolean) ?? [],
+    commodity: rawCommodities.filter(isValidCommodity),
     country: params.get("country") ?? "",
     region: params.get("region") ?? "",
     minAmount: num(params.get("minAmount"), DEFAULT_FILTERS.minAmount),
     maxAmount: num(params.get("maxAmount"), DEFAULT_FILTERS.maxAmount),
     minRoi: num(params.get("minRoi"), DEFAULT_FILTERS.minRoi),
     maxRoi: num(params.get("maxRoi"), DEFAULT_FILTERS.maxRoi),
-    duration: params.get("duration") ?? "",
-    riskRating: params.get("riskRating") ?? "",
-    status: params.get("status") ?? "",
-    sortBy: params.get("sortBy") ?? DEFAULT_FILTERS.sortBy,
+    duration: isValidDuration(duration) ? duration : "",
+    riskRating: isValidRiskRating(riskRating) ? riskRating : "",
+    status: isValidStatus(status) ? status : "",
+    sortBy: isValidSortBy(sortBy) ? sortBy : DEFAULT_FILTERS.sortBy,
   };
 }
 

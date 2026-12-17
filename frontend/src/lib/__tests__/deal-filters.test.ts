@@ -49,4 +49,43 @@ describe("deal filters", () => {
   it("ignores non-numeric URL values", () => {
     expect(parseFilters(new URLSearchParams("minRoi=abc")).minRoi).toBe(0);
   });
+
+  describe("invalid parameter handling", () => {
+    it("ignores invalid commodities", () => {
+      const params = new URLSearchParams("commodity=cocoa,invalid,coffee");
+      expect(parseFilters(params).commodity).toEqual(["cocoa", "coffee"]);
+    });
+
+    it("ignores invalid duration", () => {
+      const params = new URLSearchParams("duration=invalid-duration");
+      expect(parseFilters(params).duration).toBe("");
+    });
+
+    it("ignores invalid risk rating", () => {
+      const params = new URLSearchParams("riskRating=Very High");
+      expect(parseFilters(params).riskRating).toBe("");
+    });
+
+    it("ignores invalid status", () => {
+      const params = new URLSearchParams("status=invalid-status");
+      expect(parseFilters(params).status).toBe("");
+    });
+
+    it("ignores invalid sortBy and uses default", () => {
+      const params = new URLSearchParams("sortBy=invalid_sort");
+      expect(parseFilters(params).sortBy).toBe(DEFAULT_FILTERS.sortBy);
+    });
+
+    it("safely handles multiple invalid parameters", () => {
+      const params = new URLSearchParams(
+        "commodity=invalid1,cocoa,invalid2&duration=bad&sortBy=wrong&riskRating=BadRating&status=invalid",
+      );
+      const filters = parseFilters(params);
+      expect(filters.commodity).toEqual(["cocoa"]);
+      expect(filters.duration).toBe("");
+      expect(filters.riskRating).toBe("");
+      expect(filters.status).toBe("");
+      expect(filters.sortBy).toBe(DEFAULT_FILTERS.sortBy);
+    });
+  });
 });
