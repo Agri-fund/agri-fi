@@ -34,3 +34,14 @@ With no replica configured, reads fall back to the primary.
 
 - Ensure `hot_standby_feedback = on` to reduce query cancellations on replicas.
 - Monitor `pg_stat_replication` on the primary alongside the service's analytics.
+
+## Routing safety checklist
+
+Before enabling a reporting query on a replica, classify it as read-only and
+confirm that it does not depend on a write made earlier in the same request.
+Transactions, locking reads, settlement decisions, and any read-after-write
+path must use the `master` query runner. A replica may serve a report only when
+its observed lag is within `DATABASE_REPLICA_MAX_LAG_SECONDS`; otherwise the
+service should fall back to the primary and emit the lag/fallback metric. Keep
+the classification next to the query so a future change cannot silently route a
+financial write or consistency-sensitive read to a replica.
