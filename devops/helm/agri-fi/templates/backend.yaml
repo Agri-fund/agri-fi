@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
         - name: backend
-          image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+          image: "{{ .Values.backend.image.repository }}{{ if .Values.backend.image.digest }}@{{ .Values.backend.image.digest }}{{ else }}:{{ .Values.backend.image.tag }}{{ end }}"
           imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
           ports:
             - name: http
@@ -28,11 +28,11 @@ spec:
                 name: {{ .Values.secrets.existingSecret }}
                 optional: true
           readinessProbe:
-            httpGet: {path: {{ .Values.backend.healthPath }}, port: http}
+            httpGet: {path: {{ .Values.backend.readinessPath }}, port: http}
             initialDelaySeconds: 15
             periodSeconds: 10
           livenessProbe:
-            httpGet: {path: {{ .Values.backend.healthPath }}, port: http}
+            httpGet: {path: {{ .Values.backend.livenessPath }}, port: http}
             initialDelaySeconds: 30
             periodSeconds: 20
           resources:
