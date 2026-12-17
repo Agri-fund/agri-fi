@@ -47,6 +47,9 @@ export function toPaginatedResult<T>(
   };
 }
 
+// Legacy cursor pagination helpers (kept for backward compatibility)
+// For new code, use the improved cursor-pagination module instead
+
 export interface CursorPaginationQuery {
   cursor?: string;
   limit?: number;
@@ -58,6 +61,7 @@ export interface CursorPaginatedResult<T> {
     limit: number;
     nextCursor: string | null;
     hasMore: boolean;
+    snapshotId?: string;
   };
 }
 

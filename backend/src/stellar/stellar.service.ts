@@ -22,6 +22,7 @@ import {
   decodeCursor,
   encodeCursor,
 } from '../common/pagination';
+import { applyCursorPagination } from '../common/cursor-pagination';
 import { KmsService } from '../kms/kms.service';
 import {
   Horizon,
@@ -3201,42 +3202,19 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     limitParam?: number,
     cursorParam?: string,
   ): Promise<CursorPaginatedResult<TransactionLog>> {
-    const limit = Math.min(
-      Number.isFinite(limitParam) && limitParam! > 0 ? Number(limitParam) : 20,
-      100,
-    );
-
     const qb = this.txLogRepo.createQueryBuilder('log');
 
     if (userId) {
       qb.andWhere('log.userId = :userId', { userId });
     }
 
-    if (cursorParam) {
-      const decoded = decodeCursor(cursorParam);
-      qb.andWhere('log.createdAt < :cursor', { cursor: new Date(decoded) });
-    }
-
-    qb.orderBy('log.createdAt', 'DESC')
-      .addOrderBy('log.id', 'DESC')
-      .take(limit + 1);
-
-    const items = await qb.getMany();
-    const hasMore = items.length > limit;
-    const data = hasMore ? items.slice(0, limit) : items;
-
-    const lastItem = data[data.length - 1];
-    const nextCursor =
-      hasMore && lastItem ? encodeCursor(lastItem.createdAt) : null;
-
-    return {
-      data,
-      meta: {
-        limit,
-        nextCursor,
-        hasMore,
-      },
-    };
+    // Use improved cursor pagination with mutation safety
+    return applyCursorPagination(qb, 'log', {
+      limit: limitParam,
+      cursor: cursorParam,
+      sortField: 'createdAt',
+      sortDir: 'DESC',
+    });
   }
 
   /**
