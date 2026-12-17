@@ -119,11 +119,76 @@
       border-color: rgba(255, 255, 255, 0.3);
     }
 
+    .pending {
+      background: rgba(59, 130, 246, 0.1);
+      border: 1px solid rgba(59, 130, 246, 0.3);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 24px;
+      text-align: left;
+      display: none;
+    }
+
+    .pending.visible {
+      display: block;
+    }
+
+    .pending-title {
+      color: #93c5fd;
+      font-size: 14px;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+
+    .pending-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .pending-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: rgba(255, 255, 255, 0.05);
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+
+    .pending-item-label {
+      color: #e5e7eb;
+      font-size: 13px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+
+    .pending-item-meta {
+      color: #9ca3af;
+      font-size: 11px;
+      margin-top: 2px;
+    }
+
+    .btn-cancel {
+      background: rgba(239, 68, 68, 0.15);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      padding: 6px 12px;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .btn-cancel:hover {
+      background: rgba(239, 68, 68, 0.25);
+    }
+
     @media (prefers-reduced-motion: reduce) {
       button {
         transition: none;
       }
     }
+=======
   </style>
 </head>
 <body>
@@ -140,8 +205,13 @@
       <div class="status-text">Check your internet connection and try again</div>
     </div>
 
+    <div class="pending" id="pending-work" aria-live="polite">
+      <div class="pending-title">Pending work saved on this device</div>
+      <ul class="pending-list" id="pending-list"></ul>
+    </div>
+
     <p class="help-text">
-      Once you're back online, your cached content will be available instantly. Previously loaded pages and data will remain accessible.
+      Once you're back online, your cached content will be available instantly and any queued changes will be synced automatically. Previously loaded pages and data will remain accessible.
     </p>
 
     <div class="actions">
@@ -155,13 +225,89 @@
   </div>
 
   <script>
+    const QUEUE_STORAGE_KEY = 'agrifi:offline-mutation-queue';
+
+    function readQueue() {
+      try {
+        const raw = localStorage.getItem(QUEUE_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (err) {
+        return [];
+      }
+    }
+
+    function writeQueue(queue) {
+      try {
+        localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue));
+      } catch (err) {
+        // Storage unavailable; pending work cannot be persisted
+      }
+    }
+
+    function renderPendingWork() {
+      const queue = readQueue();
+      const container = document.getElementById('pending-work');
+      const list = document.getElementById('pending-list');
+
+      list.innerHTML = '';
+
+      if (queue.length === 0) {
+        container.classList.remove('visible');
+        return;
+      }
+
+      container.classList.add('visible');
+
+      queue.forEach((item) => {
+        const li = document.createElement('li');
+        li.className = 'pending-item';
+
+        const labelWrap = document.createElement('div');
+        const label = document.createElement('div');
+        label.className = 'pending-item-label';
+        label.textContent = item.label || item.description || 'Queued change';
+
+        const meta = document.createElement('div');
+        meta.className = 'pending-item-meta';
+        meta.textContent = item.createdAt
+          ? `Queued ${new Date(item.createdAt).toLocaleString()}`
+          : 'Waiting to sync';
+
+        labelWrap.appendChild(label);
+        labelWrap.appendChild(meta);
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.className = 'btn-cancel';
+        cancelBtn.type = 'button';
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.setAttribute('aria-label', `Cancel ${label.textContent}`);
+        cancelBtn.addEventListener('click', () => {
+          const updated = readQueue().filter((entry) => entry.id !== item.id);
+          writeQueue(updated);
+          renderPendingWork();
+        });
+
+        li.appendChild(labelWrap);
+        li.appendChild(cancelBtn);
+        list.appendChild(li);
+      });
+    }
+
+    renderPendingWork();
+    window.addEventListener('storage', (event) => {
+      if (event.key === QUEUE_STORAGE_KEY) {
+        renderPendingWork();
+      }
+    });
+
     // Listen for when connection is restored
     window.addEventListener('online', () => {
       document.querySelector('.status-icon').textContent = '✓';
-      document.querySelector('.status-text').textContent = 'Connection restored!';
+      document.querySelector('.status-text').textContent = 'Connection restored! Syncing queued work…';
       document.querySelector('.status').style.borderColor = 'rgba(16, 185, 129, 0.3)';
       document.querySelector('.status').style.background = 'rgba(16, 185, 129, 0.1)';
-      
+
       setTimeout(() => {
         location.reload();
       }, 2000);

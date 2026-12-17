@@ -40,30 +40,35 @@ export default async function TradePage({ params }: { params: { id: string } }) 
         <div className="max-w-6xl mx-auto px-4 sm:px-6 flex items-center justify-between h-14">
           <Link
             href={`/marketplace/${deal.id}`}
-            className="flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-900 transition-colors"
+            className="inline-flex items-center gap-1.5 min-h-11 min-w-11 px-2 -mx-2 text-sm text-slate-500 hover:text-slate-900 focus-visible:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 rounded-lg transition-colors"
           >
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
             </svg>
             Back to deal
           </Link>
-          <Link href="/" className="flex items-center gap-2 font-black text-slate-900">
-            <span className="text-xl">🌾</span> AgriFi
+          <Link
+            href="/"
+            className="inline-flex items-center gap-2 min-h-11 px-2 font-black text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 rounded-lg"
+          >
+            <span className="text-xl" aria-hidden="true">🌾</span> AgriFi
           </Link>
-          <div className="w-24" />
+          <div className="hidden sm:block w-24 shrink-0" aria-hidden="true" />
         </div>
       </nav>
 
-      <main className="min-h-screen bg-slate-50 px-4 py-8">
+      <main className="min-h-screen bg-slate-50 px-4 py-8 sm:px-6">
         <div className="max-w-6xl mx-auto space-y-5">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <h1 className="text-3xl font-black text-slate-900 capitalize tracking-tight">
+          <div className="flex flex-wrap items-start justify-between gap-3 sm:gap-4">
+            <div className="min-w-0">
+              <h1 className="text-2xl sm:text-3xl font-black text-slate-900 capitalize tracking-tight break-words">
                 Trade {deal.commodity}
               </h1>
-              <p className="text-slate-400 font-mono text-sm mt-1">{deal.token_symbol}</p>
+              <p className="text-slate-400 font-mono text-sm mt-1 break-all">{deal.token_symbol}</p>
             </div>
-            <StatusBadge status={deal.status} />
+            <div className="shrink-0">
+              <StatusBadge status={deal.status} />
+            </div>
           </div>
 
           <TradePanel deal={deal} />

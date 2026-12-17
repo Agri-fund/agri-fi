@@ -40,6 +40,44 @@ export default defineConfig({
         viewport: { width: 1440, height: 900 },
       },
     },
+    {
+      name: 'print-portrait',
+      testMatch: '**/print-visual.spec.ts',
+      use: {
+        ...devices['Desktop Chrome'],
+        browserName: 'chromium',
+        viewport: { width: 794, height: 1123 },
+        deviceScaleFactor: 2,
+        colorScheme: 'light',
+        launchOptions: {
+          args: ['--force-color-profile=srgb'],
+        },
+      },
+      metadata: {
+        printLayout: 'portrait',
+        pageSize: 'A4',
+        orientation: 'portrait',
+      },
+    },
+    {
+      name: 'print-landscape',
+      testMatch: '**/print-visual.spec.ts',
+      use: {
+        ...devices['Desktop Chrome'],
+        browserName: 'chromium',
+        viewport: { width: 1123, height: 794 },
+        deviceScaleFactor: 2,
+        colorScheme: 'light',
+        launchOptions: {
+          args: ['--force-color-profile=srgb'],
+        },
+      },
+      metadata: {
+        printLayout: 'landscape',
+        pageSize: 'A4',
+        orientation: 'landscape',
+      },
+    },
   ],
   webServer: {
     command: 'npm run dev',

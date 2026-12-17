@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { Activity, ArrowUpRight, Bell, Copy, FlaskConical, Pause, Play, Plus, Share2 } from 'lucide-react';
 import { getAuthToken } from '@/lib/auth-token';
 import { DashboardLayout } from '@/components/DashboardLayout';
+import { formatDateOnly } from '@/lib/date-only';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? 'http://localhost:3001';
 
@@ -35,6 +36,10 @@ type Strategy = {
   version: number;
   versionHistory: Array<{ version: number; changedAt: string }>;
 };
+
+const TOUCH_TARGET = 'inline-flex min-h-11 min-w-11 items-center justify-center';
+const ICON_BUTTON = `${TOUCH_TARGET} rounded p-2 text-slate-600 hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700`;
+const ICON_BUTTON_EMERALD = `${TOUCH_TARGET} rounded p-2 text-emerald-800 hover:bg-emerald-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700`;
 
 type Template = Pick<Strategy, 'name' | 'description' | 'criteria' | 'riskLimits'> & { id: string };
 type Match = {
@@ -307,7 +312,7 @@ export default function InvestmentStrategiesPage() {
           <button
             type="button"
             onClick={() => { setEditingId(null); setForm(emptyForm); setShowForm((value) => !value); }}
-            className="inline-flex items-center gap-2 bg-emerald-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-900"
+            className="inline-flex min-h-11 items-center gap-2 bg-emerald-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700"
           >
             <Plus size={16} aria-hidden="true" /> New strategy
           </button>
@@ -319,7 +324,7 @@ export default function InvestmentStrategiesPage() {
           <section className="border-b border-slate-200 pb-8" aria-label="Strategy editor">
             <div className="mb-5 flex items-center justify-between">
               <h2 className="text-lg font-semibold">{editingId ? 'Edit strategy' : 'Build a strategy'}</h2>
-              <button type="button" onClick={() => setShowForm(false)} className="text-sm text-slate-500 underline">Close</button>
+              <button type="button" onClick={() => setShowForm(false)} className="inline-flex min-h-11 items-center px-2 text-sm text-slate-500 underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700">Close</button>
             </div>
             <form onSubmit={submit} className="space-y-6">
               <div className="grid gap-4 md:grid-cols-2">
@@ -363,7 +368,7 @@ export default function InvestmentStrategiesPage() {
                   <input type="checkbox" checked={form.isPublic} onChange={(event) => setField('isPublic', event.target.checked)} className="accent-emerald-800" />
                   Share strategy with the community
                 </label>
-                <button disabled={saving} className="bg-emerald-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-900 disabled:opacity-60">
+                <button disabled={saving} className="inline-flex min-h-11 items-center justify-center bg-emerald-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-900 disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700">
                   {saving ? 'Saving...' : editingId ? 'Save version' : 'Create strategy'}
                 </button>
               </div>
@@ -384,14 +389,14 @@ export default function InvestmentStrategiesPage() {
                 {strategies.map((strategy) => (
                   <article key={strategy.id} className={`py-4 ${selected?.id === strategy.id ? 'border-l-2 border-emerald-800 pl-4' : ''}`}>
                     <div className="flex flex-wrap items-start justify-between gap-3">
-                      <button className="min-w-0 text-left" onClick={() => void selectStrategy(strategy)}>
+                      <button className="min-h-11 min-w-0 flex-1 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700" onClick={() => void selectStrategy(strategy)}>
                         <span className="block font-semibold">{strategy.name}</span>
                         <span className="mt-1 block text-xs text-slate-500">v{strategy.version} · {strategy.criteria.minRoi ?? 0}%+ ROI · max risk {strategy.criteria.maxRiskScore ?? 100}</span>
                       </button>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className={`text-xs font-medium ${strategy.status === 'active' ? 'text-emerald-800' : 'text-slate-500'}`}>{strategy.status}</span>
-                        <button title="Edit strategy" aria-label={`Edit ${strategy.name}`} onClick={() => edit(strategy)} className="p-2 text-slate-600 hover:bg-slate-100"><Activity size={16} /></button>
-                        {strategy.status !== 'archived' && <button title={strategy.status === 'active' ? 'Pause strategy' : 'Resume strategy'} aria-label={`${strategy.status === 'active' ? 'Pause' : 'Resume'} ${strategy.name}`} onClick={() => void toggleStatus(strategy)} className="p-2 text-slate-600 hover:bg-slate-100">{strategy.status === 'active' ? <Pause size={16} /> : <Play size={16} />}</button>}
+                        <button title="Edit strategy" aria-label={`Edit ${strategy.name}`} onClick={() => edit(strategy)} className={ICON_BUTTON}><Activity size={16} aria-hidden="true" /></button>
+                        {strategy.status !== 'archived' && <button title={strategy.status === 'active' ? 'Pause strategy' : 'Resume strategy'} aria-label={`${strategy.status === 'active' ? 'Pause' : 'Resume'} ${strategy.name}`} onClick={() => void toggleStatus(strategy)} className={ICON_BUTTON}>{strategy.status === 'active' ? <Pause size={16} aria-hidden="true" /> : <Play size={16} aria-hidden="true" />}</button>}
                         {strategy.isPublic && <Share2 size={15} className="text-emerald-800" aria-label="Shared with community" />}
                       </div>
                     </div>
@@ -409,11 +414,11 @@ export default function InvestmentStrategiesPage() {
             <div className="divide-y divide-slate-200">
               {templates.map((template) => (
                 <article key={template.id} className="flex items-center justify-between gap-3 py-3">
-                  <div>
+                  <div className="min-w-0">
                     <h3 className="text-sm font-medium">{template.name}</h3>
                     <p className="mt-1 text-xs text-slate-500">{template.description}</p>
                   </div>
-                  <button onClick={() => void createTemplate(template.id)} title={`Use ${template.name} template`} aria-label={`Use ${template.name} template`} className="p-2 text-emerald-800 hover:bg-emerald-50"><Plus size={17} /></button>
+                  <button onClick={() => void createTemplate(template.id)} title={`Use ${template.name} template`} aria-label={`Use ${template.name} template`} className={ICON_BUTTON_EMERALD}><Plus size={17} aria-hidden="true" /></button>
                 </article>
               ))}
             </div>
@@ -429,8 +434,8 @@ export default function InvestmentStrategiesPage() {
             <div className="grid gap-x-8 sm:grid-cols-2 lg:grid-cols-3">
               {shared.map((item) => (
                 <article key={item.id} className="flex items-start justify-between gap-3 border-b border-slate-200 py-3">
-                  <div><h3 className="text-sm font-medium">{item.name}</h3><p className="mt-1 text-xs text-slate-500">Version {item.version} · {item.description}</p></div>
-                  <button onClick={() => void cloneShared(item.id)} title="Copy strategy" aria-label={`Copy ${item.name}`} className="p-2 text-slate-600 hover:bg-slate-100"><Copy size={16} /></button>
+                  <div className="min-w-0"><h3 className="text-sm font-medium">{item.name}</h3><p className="mt-1 text-xs text-slate-500">Version {item.version} · {item.description}</p></div>
+                  <button onClick={() => void cloneShared(item.id)} title="Copy strategy" aria-label={`Copy ${item.name}`} className={ICON_BUTTON}><Copy size={16} aria-hidden="true" /></button>
                 </article>
               ))}
             </div>
@@ -441,7 +446,7 @@ export default function InvestmentStrategiesPage() {
           <section className="border-t-2 border-slate-900 pt-5">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div><p className="text-xs font-semibold uppercase tracking-widest text-slate-500">Strategy activity</p><h2 className="mt-1 text-xl font-semibold">{selected.name}</h2></div>
-              <button onClick={() => void runBacktest()} className="inline-flex items-center gap-2 border border-slate-300 px-3 py-2 text-sm hover:bg-slate-50"><FlaskConical size={15} /> Run backtest</button>
+              <button onClick={() => void runBacktest()} className="inline-flex min-h-11 items-center gap-2 border border-slate-300 px-3 py-2 text-sm hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700"><FlaskConical size={15} aria-hidden="true" /> Run backtest</button>
             </div>
             {performance && <div className="mt-5 grid grid-cols-2 gap-4 border-y border-slate-200 py-4 sm:grid-cols-4">
               <Metric label="Matched deals" value={String(performance.matchCount ?? 0)} />
@@ -459,15 +464,15 @@ export default function InvestmentStrategiesPage() {
               {matches.length === 0 ? <p className="py-3 text-sm text-slate-500">No matches recorded for this strategy yet.</p> : (
                 <div className="divide-y divide-slate-200">
                   {matches.map((match) => <article key={match.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                    <div><p className="text-sm font-medium">{match.deal?.title || match.deal?.commodity || 'Trade deal'}</p><p className="mt-1 text-xs text-slate-500">{match.deal?.farmLocation} · {match.expectedRoi ?? '—'}% expected ROI · ${Number(match.allocationUsd).toLocaleString()} suggested allocation</p></div>
-                    <a href={`/deals/${match.dealId}`} className="inline-flex items-center gap-1 text-sm font-medium text-emerald-800 hover:underline">Review deal <ArrowUpRight size={14} /></a>
+                    <div className="min-w-0"><p className="text-sm font-medium">{match.deal?.title || match.deal?.commodity || 'Trade deal'}</p><p className="mt-1 text-xs text-slate-500">{match.deal?.farmLocation} · {match.expectedRoi ?? '—'}% expected ROI · ${Number(match.allocationUsd).toLocaleString()} suggested allocation · Matched {formatDateOnly(match.createdAt)}</p></div>
+                    <a href={`/deals/${match.dealId}`} className="inline-flex min-h-11 items-center gap-1 px-2 text-sm font-medium text-emerald-800 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700">Review deal <ArrowUpRight size={14} aria-hidden="true" /></a>
                   </article>)}
                 </div>
               )}
             </div>
             {selected.versionHistory?.length > 0 && <details className="mt-5 border-t border-slate-200 pt-3 text-sm">
               <summary className="cursor-pointer font-medium">Version history ({selected.versionHistory.length})</summary>
-              <ol className="mt-3 space-y-2 text-xs text-slate-600">{selected.versionHistory.map((entry) => <li key={entry.version}>v{entry.version} · {new Date(entry.changedAt).toLocaleString()}</li>)}</ol>
+              <ol className="mt-3 space-y-2 text-xs text-slate-600">{selected.versionHistory.map((entry) => <li key={entry.version}>v{entry.version} · {formatDateOnly(entry.changedAt)}</li>)}</ol>
             </details>}
           </section>
         )}

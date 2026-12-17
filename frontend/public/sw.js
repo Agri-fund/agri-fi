@@ -80,12 +80,25 @@ self.addEventListener("activate", (event) => {
 // ── Message: handle cache invalidation and other commands from client ────────
 self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "AGRIFI_OFFLINE_SYNC") {
-    event.waitUntil(self.registration.showNotification("AgriFi sync", {
-      body: "Offline changes are ready to synchronize.",
-      icon: "/icon-192.png",
-      tag: "agrifi-offline-sync",
-      data: { url: "/", eventType: "sync" },
-    }));
+    event.waitUntil(
+      (async () => {
+        // Notify active clients so they can replay the persisted mutation queue
+        await notifyClientsOfSync();
+        await self.registration.showNotification("AgriFi sync", {
+          body: "Offline changes are ready to synchronize.",
+          icon: "/icon-192.png",
+          tag: "agrifi-offline-sync",
+          data: { url: "/", eventType: "sync" },
+        });
+      })(),
+    );
+  }
+  if (event.data && event.data.type === "AGRIFI_QUEUE_MUTATION") {
+    // A mutation was queued while offline; ask the browser to retry when online
+    event.waitUntil(registerBackgroundSync());
+  }
+  if (event.data && event.data.type === "AGRIFI_SYNC_REQUEST") {
+    event.waitUntil(notifyClientsOfSync());
   }
   if (event.data && event.data.type === "CLEAR_CACHE") {
     console.log("[SW] Clear cache command received");
@@ -99,6 +112,31 @@ self.addEventListener("message", (event) => {
     );
   }
 });
+
+// ── Offline mutation queue helpers ───────────────────────────────────────────
+const SYNC_TAG = "agrifi-offline-sync";
+
+async function notifyClientsOfSync() {
+  const clientList = await self.clients.matchAll({
+    type: "window",
+    includeUncontrolled: true,
+  });
+  clientList.forEach((client) => {
+    client.postMessage({ type: "AGRIFI_OFFLINE_SYNC" });
+  });
+}
+
+async function registerBackgroundSync() {
+  if (!self.registration || !("sync" in self.registration)) {
+    // Background Sync unsupported: clients will replay on reconnect/refresh
+    return;
+  }
+  try {
+    await self.registration.sync.register(SYNC_TAG);
+  } catch (err) {
+    console.warn("[SW] Background sync registration failed:", err);
+  }
+}
 
 // ── Fetch: route requests to appropriate caching strategy ────────────────────
 self.addEventListener("fetch", (event) => {
@@ -248,11 +286,28 @@ async function cacheFirstStrategy(request) {
 
 // ── Background sync: prompt active clients to replay the IndexedDB queue ──────
 self.addEventListener("sync", (event) => {
-  if (event.tag !== "agrifi-offline-sync") return;
-  event.waitUntil((async () => {
-    const clientList = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    clientList.forEach((client) => client.postMessage({ type: "AGRIFI_OFFLINE_SYNC" }));
-  })());
+  if (event.tag !== SYNC_TAG) return;
+  event.waitUntil(
+    (async () => {
+      // Ask every open client to replay the persisted mutation queue
+      await notifyClientsOfSync();
+
+      // If no client is open, open the app so queued work can be replayed
+      const clientList = await self.clients.matchAll({
+        type: "window",
+        includeUncontrolled: true,
+      });
+      if (clientList.length === 0 && self.clients.openWindow) {
+        await self.clients.openWindow("/");
+      }
+    })(),
+  );
+});
+
+// ── Periodic sync (where supported): keep queued work draining ───────────────
+self.addEventListener("periodicsync", (event) => {
+  if (event.tag !== SYNC_TAG) return;
+  event.waitUntil(notifyClientsOfSync());
 });
 
 // ── Push: display a notification for every incoming push message ─────────────
