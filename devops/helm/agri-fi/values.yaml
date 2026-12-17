@@ -5,6 +5,8 @@ backend:
   image:
     repository: agri-fi/backend
     tag: latest
+    # Set to an immutable sha256 digest for production deployments.
+    digest: ""
     pullPolicy: IfNotPresent
   replicaCount: 2
   service:
@@ -13,7 +15,8 @@ backend:
   resources:
     requests: {cpu: 250m, memory: 256Mi}
     limits: {cpu: 500m, memory: 512Mi}
-  healthPath: /health
+  readinessPath: /health/ready
+  livenessPath: /health/live
   autoscaling:
     enabled: true
     minReplicas: 2
@@ -25,6 +28,8 @@ frontend:
   image:
     repository: agri-fi/frontend
     tag: latest
+    # Set to an immutable sha256 digest for production deployments.
+    digest: ""
     pullPolicy: IfNotPresent
   replicaCount: 2
   service:
