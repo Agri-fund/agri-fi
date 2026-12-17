@@ -22,6 +22,7 @@ import {
   scoreNameSimilarity,
 } from './aml-name-match';
 import { AuditService } from '../audit/audit.service';
+import { SanctionsReviewQueueService } from './sanctions-review-queue.service';
 
 export interface ScreeningOutcome {
   subjectType: AmlScreeningSubjectType;
@@ -67,6 +68,8 @@ export class SanctionsScreeningService {
     private readonly auditService: AuditService,
     @Optional()
     private readonly walletScreener?: OfacSanctionsCheckService,
+    @Optional()
+    private readonly reviewQueue?: SanctionsReviewQueueService,
   ) {}
 
   private get matchThreshold(): number {
@@ -245,6 +248,20 @@ export class SanctionsScreeningService {
         priority: severity,
       });
       caseNumber = created.caseNumber;
+    }
+    if (this.reviewQueue && outcome.decision !== 'clear') {
+      await this.reviewQueue.enqueue({
+        alertId: alert.id,
+        caseNumber,
+        subjectType: outcome.subjectType,
+        subjectId: outcome.subjectId,
+        subjectLabel: outcome.subjectLabel ?? outcome.matchedName ?? null,
+        jurisdiction: user?.country ?? null,
+        riskTier: severity,
+        priority: severity,
+        score: outcome.score,
+        listSource: outcome.listSource,
+      });
     }
     return { alertId: alert.id, caseNumber };
   }
@@ -513,5 +530,20 @@ export class SanctionsScreeningService {
       requestDetails: summary,
     });
     return summary;
+  }
+
+  /**
+   * Evaluate SLA deadlines for every open review-queue item and escalate the
+   * ones that have breached (#1545). Safe to call from a scheduler.
+   */
+  async evaluateReviewQueueSla(): Promise<{
+    evaluated: number;
+    breached: number;
+    escalated: number;
+  }> {
+    if (!this.reviewQueue) {
+      return { evaluated: 0, breached: 0, escalated: 0 };
+    }
+    return this.reviewQueue.evaluateSla();
   }
 }

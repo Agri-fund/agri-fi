@@ -17,11 +17,16 @@ import { AmlDispositionFeedback } from './entities/aml-disposition-feedback.enti
 import { AmlSarReport } from './entities/aml-sar-report.entity';
 import { AmlRegulatorySubmission } from './entities/aml-regulatory-submission.entity';
 import { SanctionsListEntry } from './entities/sanctions-list-entry.entity';
+import { SanctionsReviewQueueItem } from './entities/sanctions-review-queue-item.entity';
+import { SanctionsReviewQueueSlaThreshold } from './entities/sanctions-review-queue-sla-threshold.entity';
+import { SanctionsReviewQueueHistory } from './entities/sanctions-review-queue-history.entity';
 import { AmlRulesService } from './aml-rules.service';
 import { AmlCaseService } from './aml-case.service';
 import { TransactionMonitoringService } from './transaction-monitoring.service';
 import { SanctionsListService } from './sanctions-list.service';
 import { SanctionsScreeningService } from './sanctions-screening.service';
+import { SanctionsReviewQueueService } from './sanctions-review-queue.service';
+import { SanctionsReviewQueueSlaService } from './sanctions-review-queue-sla.service';
 import { SarGenerationService } from './sar-generation.service';
 import { RegulatoryReportingService } from './regulatory-reporting.service';
 import { AmlMonitoringCronService } from './aml-monitoring-cron.service';
@@ -44,6 +49,9 @@ import { AmlMonitoringController } from './aml-monitoring.controller';
       AmlSarReport,
       AmlRegulatorySubmission,
       SanctionsListEntry,
+      SanctionsReviewQueueItem,
+      SanctionsReviewQueueSlaThreshold,
+      SanctionsReviewQueueHistory,
       User,
       Investment,
       PaymentDistribution,
@@ -61,6 +69,8 @@ import { AmlMonitoringController } from './aml-monitoring.controller';
     TransactionMonitoringService,
     SanctionsListService,
     SanctionsScreeningService,
+    SanctionsReviewQueueService,
+    SanctionsReviewQueueSlaService,
     SarGenerationService,
     RegulatoryReportingService,
     AmlMonitoringCronService,
@@ -71,6 +81,8 @@ import { AmlMonitoringController } from './aml-monitoring.controller';
     TransactionMonitoringService,
     SanctionsListService,
     SanctionsScreeningService,
+    SanctionsReviewQueueService,
+    SanctionsReviewQueueSlaService,
     SarGenerationService,
     RegulatoryReportingService,
   ],

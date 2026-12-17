@@ -11,6 +11,9 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { Investment, InvestmentStatus } from './entities/investment.entity';
+import { RefundAllocation } from './entities/refund-allocation.entity';
+import { RefundAuditEntry } from './entities/refund-audit-entry.entity';
+=======
 import { CreateInvestmentDto } from './dto/create-investment.dto';
 import {
   TradeDeal,
@@ -44,6 +47,17 @@ export interface CreateInvestmentResult {
   unsignedXdr: string;
   feeBreakdown: FeeBreakdown;
 }
+
+export interface RefundAllocationResult {
+  investmentId: string;
+  investorId: string;
+  tradeDealId: string;
+  amountUsd: number;
+  tokenAmount: number;
+  idempotencyKey: string;
+  alreadyApplied: boolean;
+}
+=======
 
 const STELLAR_TX_HASH_PATTERN = /^[a-f0-9]{64}$/i;
 const TRAVEL_RULE_THRESHOLD_USD = 1000;
@@ -627,17 +641,118 @@ export class InvestmentsService {
     investmentId: string,
     actorId?: string,
     reason?: string,
-  ): Promise<void> {
-    await this.investmentRepo.update(investmentId, {
-      status: InvestmentStatus.REFUNDED,
+    idempotencyKey?: string,
+  ): Promise<RefundAllocationResult> {
+    const refundKey = idempotencyKey ?? `refund:${investmentId}`;
+
+    return this.dataSource.transaction(async (manager) => {
+      // Lock the investment row first so concurrent refund requests serialize.
+      const investment = await manager.findOne(Investment, {
+        where: { id: investmentId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!investment) {
+        throw new NotFoundException('Investment not found.');
+      }
+
+      // Idempotency guard: if this refund request was already allocated,
+      // return the stored original result without re-applying adjustments.
+      const existingAllocation = await manager.findOne(RefundAllocation, {
+        where: { idempotencyKey: refundKey },
+      });
+      if (existingAllocation) {
+        return {
+          investmentId: existingAllocation.investmentId,
+          investorId: existingAllocation.investorId,
+          tradeDealId: existingAllocation.tradeDealId,
+          amountUsd: Number(existingAllocation.amountUsd),
+          tokenAmount: existingAllocation.tokenAmount,
+          idempotencyKey: existingAllocation.idempotencyKey,
+          alreadyApplied: true,
+        };
+      }
+
+      // Lock the investor and deal balance rows in a deterministic order to
+      // avoid deadlocks between concurrent refund/distribution requests.
+      const investor = await manager.findOne(User, {
+        where: { id: investment.investorId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!investor) {
+        throw new NotFoundException('Investor not found.');
+      }
+
+      const tradeDeal = await manager.findOne(TradeDeal, {
+        where: { id: investment.tradeDealId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!tradeDeal) {
+        throw new NotFoundException('Trade deal not found.');
+      }
+
+      const amountUsd = Number(investment.amountUsd);
+      const tokenAmount = investment.tokenAmount;
+
+      // Apply the balance adjustments exactly once inside the locked tx.
+      await manager.update(Investment, investmentId, {
+        status: InvestmentStatus.REFUNDED,
+      });
+
+      const newTotalInvested = Math.max(
+        0,
+        Number(tradeDeal.totalInvested ?? 0) - amountUsd,
+      );
+      await manager.update(TradeDeal, tradeDeal.id, {
+        totalInvested: newTotalInvested,
+      });
+
+      const allocation = manager.create(RefundAllocation, {
+        idempotencyKey: refundKey,
+        investmentId,
+        investorId: investment.investorId,
+        tradeDealId: tradeDeal.id,
+        amountUsd,
+        tokenAmount,
+        reason: reason ?? null,
+        actorId: actorId ?? null,
+      });
+      await manager.save(allocation);
+
+      // Emit exactly one audit allocation decision per refund, inside the tx.
+      await manager.save(
+        manager.create(RefundAuditEntry, {
+          idempotencyKey: refundKey,
+          investmentId,
+          investorId: investment.investorId,
+          tradeDealId: tradeDeal.id,
+          decision: 'ALLOCATED',
+          amountUsd,
+          tokenAmount,
+          reason: reason ?? null,
+          actorId: actorId ?? null,
+        }),
+      );
+
+      await this.eventStore?.append(
+        investmentId,
+        'InvestmentRefunded',
+        { reason, idempotencyKey: refundKey },
+        actorId,
+      );
+
+      return {
+        investmentId,
+        investorId: investment.investorId,
+        tradeDealId: tradeDeal.id,
+        amountUsd,
+        tokenAmount,
+        idempotencyKey: refundKey,
+        alreadyApplied: false,
+      };
     });
-    await this.eventStore?.append(
-      investmentId,
-      'InvestmentRefunded',
-      { reason },
-      actorId,
-    );
   }
+=======
 
   async reconcileStateFromEvents(investmentId: string): Promise<Investment> {
     if (!this.eventStore)

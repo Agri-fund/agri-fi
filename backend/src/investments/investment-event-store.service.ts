@@ -56,6 +56,58 @@ export class InvestmentEventStore {
   }
 
   /**
+   * Appends a refund allocation event guarded by an idempotency key.
+   * If an allocation event with the same key already exists, the original
+   * event is returned instead of creating a duplicate event or audit entry.
+   */
+  async appendRefundAllocation(
+    investmentId: string,
+    idempotencyKey: string,
+    payload: Record<string, any> = {},
+    actorId?: string,
+  ): Promise<InvestmentEvent> {
+    const existing = await this.findRefundAllocation(
+      investmentId,
+      idempotencyKey,
+    );
+    if (existing) {
+      this.logger.log(
+        `Duplicate refund allocation ${idempotencyKey} for investment ${investmentId}; returning original result`,
+      );
+      return existing;
+    }
+
+    return this.append(
+      investmentId,
+      InvestmentEventType.REFUND_ALLOCATION,
+      { ...payload, idempotencyKey },
+      actorId,
+    );
+  }
+
+  /**
+   * Looks up the original refund allocation event for an idempotency key.
+   */
+  async findRefundAllocation(
+    investmentId: string,
+    idempotencyKey: string,
+  ): Promise<InvestmentEvent | null> {
+    const events = await this.eventRepo.find({
+      where: {
+        investmentId,
+        eventType: InvestmentEventType.REFUND_ALLOCATION,
+      },
+      order: { occurredAt: 'ASC' },
+    });
+
+    return (
+      events.find(
+        (event) => event.payload?.idempotencyKey === idempotencyKey,
+      ) ?? null
+    );
+  }
+
+  /**
    * Derives current investment state projection by replaying historical events.
    */
   async rebuildStateFromEvents(investmentId: string): Promise<StateProjection> {
