@@ -35,6 +35,69 @@ import { DealSummaryService } from '../ai/deal-summary.service';
 
 const ALLOWED_MIME_TYPES = ['application/pdf', 'image/png', 'image/jpeg'];
 
+/**
+ * Configurable document retention classes (#1522).
+ *
+ * Each class defines how long a document must be retained (in days) and how
+ * many days before expiry an administrative review warning is raised.
+ * Retention classes are configurable via `DOCUMENT_RETENTION_CLASSES` (JSON)
+ * and documented in `docs/compliance/document-retention.md`.
+ */
+export interface RetentionClassConfig {
+  /** Machine-readable class identifier, e.g. `trade-finance-7y`. */
+  name: string;
+  /** Human-readable description shown in admin tooling. */
+  description: string;
+  /** Minimum retention period in days from document creation. */
+  retentionDays: number;
+  /** Days before expiry at which an administrative review warning is raised. */
+  reviewWarningDays: number;
+}
+
+export const DEFAULT_RETENTION_CLASSES: RetentionClassConfig[] = [
+  {
+    name: 'standard-7y',
+    description: 'Standard trade documents retained for 7 years.',
+    retentionDays: 365 * 7,
+    reviewWarningDays: 30,
+  },
+  {
+    name: 'financial-10y',
+    description: 'Financial and settlement records retained for 10 years.',
+    retentionDays: 365 * 10,
+    reviewWarningDays: 60,
+  },
+  {
+    name: 'kyc-5y',
+    description: 'KYC and identity documents retained for 5 years.',
+    retentionDays: 365 * 5,
+    reviewWarningDays: 30,
+  },
+  {
+    name: 'ephemeral-1y',
+    description: 'Low-risk operational documents retained for 1 year.',
+    retentionDays: 365,
+    reviewWarningDays: 14,
+  },
+];
+
+export interface DocumentRetentionState {
+  documentId: string;
+  retentionClass: string;
+  retentionDays: number;
+  reviewWarningDays: number;
+  createdAt: Date;
+  expiresAt: Date;
+  legalHold: boolean;
+  legalHoldReason?: string;
+  legalHoldPlacedAt?: Date;
+  legalHoldPlacedBy?: string;
+  legalHoldReleasedAt?: Date;
+  legalHoldReleasedBy?: string;
+  nearExpiry: boolean;
+  deletionBlocked: boolean;
+}
+
 interface UploadChunkSession {
   fileId: string;
   totalChunks: number;
@@ -50,6 +113,8 @@ export class DocumentsService {
   private readonly scannedFiles = new WeakSet<object>();
   private readonly uploadChunkSessions = new Map<string, UploadChunkSession>();
   private readonly uploadChunkSessionTtlMs = 60 * 60 * 1000;
+  private readonly retentionStates = new Map<string, DocumentRetentionState>();
+  private retentionClasses: RetentionClassConfig[] | null = null;
 
   constructor(
     private readonly lazyModuleLoader: LazyModuleLoader,
@@ -63,6 +128,259 @@ export class DocumentsService {
     @Optional() private readonly watermarkService?: WatermarkService,
     @Optional() private readonly dealSummaryService?: DealSummaryService,
   ) {}
+
+  /**
+   * Returns the configured retention classes. Classes can be overridden via
+   * the `DOCUMENT_RETENTION_CLASSES` config value (JSON array); otherwise the
+   * documented defaults are used.
+   */
+  getRetentionClasses(): RetentionClassConfig[] {
+    if (this.retentionClasses) return this.retentionClasses;
+
+    const raw = this.config?.get?.<string>('DOCUMENT_RETENTION_CLASSES');
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const validated = parsed.filter(
+            (entry): entry is RetentionClassConfig =>
+              entry &&
+              typeof entry.name === 'string' &&
+              typeof entry.retentionDays === 'number' &&
+              entry.retentionDays > 0,
+          );
+          if (validated.length > 0) {
+            this.retentionClasses = validated.map((entry) => ({
+              name: entry.name,
+              description: entry.description ?? entry.name,
+              retentionDays: entry.retentionDays,
+              reviewWarningDays:
+                typeof entry.reviewWarningDays === 'number' &&
+                entry.reviewWarningDays >= 0
+                  ? entry.reviewWarningDays
+                  : 30,
+            }));
+            return this.retentionClasses;
+          }
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Invalid DOCUMENT_RETENTION_CLASSES configuration; falling back to defaults: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    this.retentionClasses = DEFAULT_RETENTION_CLASSES;
+    return this.retentionClasses;
+  }
+
+  private resolveRetentionClass(name?: string): RetentionClassConfig {
+    const classes = this.getRetentionClasses();
+    if (!name) return classes[0];
+    const match = classes.find((c) => c.name === name);
+    if (!match) {
+      throw new BadRequestException({
+        code: 'UNKNOWN_RETENTION_CLASS',
+        message: `Unknown retention class "${name}".`,
+        availableClasses: classes.map((c) => c.name),
+      });
+    }
+    return match;
+  }
+
+  /**
+   * Assigns (or updates) the retention class for a document and computes its
+   * expiry date. Existing legal-hold state is preserved.
+   */
+  assignRetentionClass(
+    documentId: string,
+    retentionClass: string,
+    createdAt: Date = new Date(),
+  ): DocumentRetentionState {
+    const resolved = this.resolveRetentionClass(retentionClass);
+    const existing = this.retentionStates.get(documentId);
+
+    const expiresAt = new Date(
+      createdAt.getTime() + resolved.retentionDays * 24 * 60 * 60 * 1000,
+    );
+
+    const state: DocumentRetentionState = {
+      documentId,
+      retentionClass: resolved.name,
+      retentionDays: resolved.retentionDays,
+      reviewWarningDays: resolved.reviewWarningDays,
+      createdAt,
+      expiresAt,
+      legalHold: existing?.legalHold ?? false,
+      legalHoldReason: existing?.legalHoldReason,
+      legalHoldPlacedAt: existing?.legalHoldPlacedAt,
+      legalHoldPlacedBy: existing?.legalHoldPlacedBy,
+      legalHoldReleasedAt: existing?.legalHoldReleasedAt,
+      legalHoldReleasedBy: existing?.legalHoldReleasedBy,
+      nearExpiry: false,
+      deletionBlocked: existing?.legalHold ?? false,
+    };
+
+    this.retentionStates.set(documentId, state);
+    return this.refreshRetentionState(state);
+  }
+
+  private refreshRetentionState(
+    state: DocumentRetentionState,
+    now: Date = new Date(),
+  ): DocumentRetentionState {
+    const warningThreshold = new Date(
+      state.expiresAt.getTime() -
+        state.reviewWarningDays * 24 * 60 * 60 * 1000,
+    );
+    state.nearExpiry = now >= warningThreshold && now < state.expiresAt;
+    state.deletionBlocked = state.legalHold;
+    return state;
+  }
+
+  getRetentionState(documentId: string): DocumentRetentionState | null {
+    const state = this.retentionStates.get(documentId);
+    if (!state) return null;
+    return this.refreshRetentionState(state);
+  }
+
+  /**
+   * Places a legal hold on a document. Legal holds override normal deletion
+   * schedules and are recorded in the immutable audit log.
+   */
+  async placeLegalHold(
+    documentId: string,
+    reason: string,
+    actorId: string,
+  ): Promise<DocumentRetentionState> {
+    if (!reason || !reason.trim()) {
+      throw new BadRequestException('A legal hold reason is required.');
+    }
+
+    let state = this.retentionStates.get(documentId);
+    if (!state) {
+      // Documents without an explicit class fall back to the default class.
+      state = this.assignRetentionClass(
+        documentId,
+        this.getRetentionClasses()[0].name,
+      );
+    }
+
+    if (state.legalHold) {
+      throw new BadRequestException({
+        code: 'LEGAL_HOLD_ALREADY_ACTIVE',
+        message: 'A legal hold is already active for this document.',
+        documentId,
+      });
+    }
+
+    state.legalHold = true;
+    state.legalHoldReason = reason;
+    state.legalHoldPlacedAt = new Date();
+    state.legalHoldPlacedBy = actorId;
+    state.legalHoldReleasedAt = undefined;
+    state.legalHoldReleasedBy = undefined;
+    this.refreshRetentionState(state);
+
+    await this.auditService
+      .logEvent({
+        actorId,
+        actorRole: 'admin',
+        route: 'POST /api/v1/documents/:id/legal-hold',
+        statusCode: 200,
+        requestDetails: {
+          action: 'LEGAL_HOLD_PLACED',
+          documentId,
+          reason,
+          retentionClass: state.retentionClass,
+          expiresAt: state.expiresAt.toISOString(),
+        },
+      })
+      .catch(() => null);
+
+    return state;
+  }
+
+  /**
+   * Releases an active legal hold. The release is recorded in the immutable
+   * audit log and normal retention schedules resume.
+   */
+  async releaseLegalHold(
+    documentId: string,
+    actorId: string,
+    note?: string,
+  ): Promise<DocumentRetentionState> {
+    const state = this.retentionStates.get(documentId);
+    if (!state) {
+      throw new NotFoundException('Document retention state not found.');
+    }
+    if (!state.legalHold) {
+      throw new BadRequestException({
+        code: 'NO_ACTIVE_LEGAL_HOLD',
+        message: 'No active legal hold exists for this document.',
+        documentId,
+      });
+    }
+
+    state.legalHold = false;
+    state.legalHoldReleasedAt = new Date();
+    state.legalHoldReleasedBy = actorId;
+    this.refreshRetentionState(state);
+
+    await this.auditService
+      .logEvent({
+        actorId,
+        actorRole: 'admin',
+        route: 'POST /api/v1/documents/:id/legal-hold/release',
+        statusCode: 200,
+        requestDetails: {
+          action: 'LEGAL_HOLD_RELEASED',
+          documentId,
+          reason: state.legalHoldReason,
+          note,
+          retentionClass: state.retentionClass,
+          expiresAt: state.expiresAt.toISOString(),
+        },
+      })
+      .catch(() => null);
+
+    return state;
+  }
+
+  /**
+   * Guards deletion/anonymisation. Throws when a legal hold is active so that
+   * holds always override normal deletion schedules.
+   */
+  assertDeletionAllowed(documentId: string): void {
+    const state = this.retentionStates.get(documentId);
+    if (state?.legalHold) {
+      throw new BadRequestException({
+        code: 'LEGAL_HOLD_ACTIVE',
+        message:
+          'Document cannot be deleted or anonymised while a legal hold is active.',
+        documentId,
+        legalHoldReason: state.legalHoldReason,
+        legalHoldPlacedAt: state.legalHoldPlacedAt,
+      });
+    }
+  }
+
+  /**
+   * Returns documents that are within their administrative review window
+   * (near expiry) and not under legal hold.
+   */
+  getNearExpiryDocuments(now: Date = new Date()): DocumentRetentionState[] {
+    const result: DocumentRetentionState[] = [];
+    for (const state of this.retentionStates.values()) {
+      this.refreshRetentionState(state, now);
+      if (state.nearExpiry && !state.legalHold) {
+        result.push(state);
+      }
+    }
+    return result;
+  }
 
   /**
    * Fire-and-forget AI summary regeneration after a deal's documents change.
@@ -363,6 +681,7 @@ export class DocumentsService {
     userId,
     signatureAsc,
     watermark,
+    retentionClass,
   }: {
     file: Express.Multer.File;
     docType: string;
@@ -370,6 +689,7 @@ export class DocumentsService {
     userId: string;
     signatureAsc?: string;
     watermark?: WatermarkOptions;
+    retentionClass?: string;
   }) {
     await this.scanBeforeUpload(file, userId);
 
@@ -457,6 +777,13 @@ export class DocumentsService {
 
     await this.classificationService.classify(doc, file.buffer, file.originalname);
     const classifiedDocument = await this.tradeDealsService.getDocument(doc.id);
+
+    // 5a. Assign the document's retention class so expiry and legal-hold
+    //     rules apply from creation (#1522).
+    this.assignRetentionClass(
+      doc.id,
+      retentionClass ?? this.getRetentionClasses()[0].name,
+    );
 
     // 6. New documents may change the deal's plain-language summary (#1415).
     this.triggerDealSummaryRegeneration(tradeDealId);
@@ -615,6 +942,8 @@ export class DocumentsService {
         'Storage provider returned an invalid IPFS CID.',
       );
     }
+
+    this.assertDeletionAllowed(documentId);
 
     await this.tradeDealsService.updateDocumentStorage(documentId, hash, url);
 

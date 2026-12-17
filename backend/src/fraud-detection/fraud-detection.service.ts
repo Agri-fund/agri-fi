@@ -29,6 +29,46 @@ export interface FraudScore {
   riskLevel: RiskLevel;
   signals: FraudSignal[];
   evaluatedAt: Date;
+  /** Policy version applied to produce this decision (#1524). */
+  policyId?: string;
+  policyVersion?: string;
+  /** Snapshot of the inputs used for the decision (for deterministic replay). */
+  inputs?: Record<string, unknown>;
+  /** Identifier of the persisted decision record, when available. */
+  decisionId?: string;
+}
+
+/** Immutable record of an automated fraud/risk decision (#1524). */
+export interface PolicyDecisionRecord {
+  decisionId: string;
+  policyId: string;
+  policyVersion: string;
+  entityId: string;
+  entityType: 'investment' | 'user';
+  inputs: Record<string, unknown>;
+  outcome: {
+    score: number;
+    riskLevel: RiskLevel;
+    signals: FraudSignal[];
+  };
+  decidedAt: Date;
+}
+
+/** A versioned, immutable snapshot of the fraud scoring policy. */
+export interface FraudPolicyVersion {
+  policyId: string;
+  version: string;
+  mediumThreshold: number;
+  highThreshold: number;
+  rules: FraudPolicyRule[];
+  createdAt: Date;
+}
+
+export interface FraudPolicyRule {
+  name: string;
+  weight: number;
+  /** Threshold parameter used by the rule (e.g. amount or count). */
+  threshold?: number;
 }
 
 export interface FraudReviewItem {
@@ -40,6 +80,26 @@ export interface FraudReviewItem {
 // Score thresholds
 const MEDIUM_THRESHOLD = 40;
 const HIGH_THRESHOLD = 70;
+
+const FRAUD_POLICY_ID = 'fraud-scoring-policy';
+const FRAUD_POLICY_VERSION = '1.0.0';
+
+const DEFAULT_FRAUD_POLICY: FraudPolicyVersion = {
+  policyId: FRAUD_POLICY_ID,
+  version: FRAUD_POLICY_VERSION,
+  mediumThreshold: MEDIUM_THRESHOLD,
+  highThreshold: HIGH_THRESHOLD,
+  rules: [
+    { name: 'LARGE_SINGLE_INVESTMENT', weight: 30, threshold: 500_000 },
+    { name: 'ELEVATED_INVESTMENT_AMOUNT', weight: 15, threshold: 100_000 },
+    { name: 'RAPID_SUCCESSIVE_INVESTMENTS', weight: 25, threshold: 5 },
+    { name: 'NEW_ACCOUNT_HIGH_VALUE', weight: 35 },
+    { name: 'REPEATED_KYC_SUBMISSIONS', weight: 40, threshold: 5 },
+    { name: 'UNVERIFIED_KYC_WITH_INVESTMENTS', weight: 50 },
+    { name: 'EXCESSIVE_FAILED_AUTH', weight: 30, threshold: 10 },
+  ],
+  createdAt: new Date(0),
+};
 
 // ── Federated learning types (#1191) ─────────────────────────────────────────
 
@@ -685,6 +745,13 @@ export class FederatedLearningService {
 
 @Injectable()
 export class FraudDetectionService {
+  /** Immutable history of policy versions, keyed by `${policyId}@${version}`. */
+  private readonly policyVersions = new Map<string, FraudPolicyVersion>();
+  /** Persisted decision records keyed by decisionId. */
+  private readonly decisionRecords = new Map<string, PolicyDecisionRecord>();
+  private activePolicy: FraudPolicyVersion;
+  private decisionCounter = 0;
+
   constructor(
     @InjectRepository(Investment)
     private readonly investmentRepo: Repository<Investment>,
@@ -695,6 +762,104 @@ export class FraudDetectionService {
     private readonly logger: PinoLogger,
   ) {
     (this.logger as any).setContext(FraudDetectionService.name);
+    this.activePolicy = DEFAULT_FRAUD_POLICY;
+    this.policyVersions.set(
+      this.policyKey(DEFAULT_FRAUD_POLICY.policyId, DEFAULT_FRAUD_POLICY.version),
+      DEFAULT_FRAUD_POLICY,
+    );
+  }
+
+  // ── Policy versioning (#1524) ──────────────────────────────────────────────
+
+  /** Register a new policy version. Existing versions are never mutated. */
+  registerPolicyVersion(policy: FraudPolicyVersion): FraudPolicyVersion {
+    const key = this.policyKey(policy.policyId, policy.version);
+    if (this.policyVersions.has(key)) {
+      throw new Error(
+        `Policy ${policy.policyId} version ${policy.version} already exists and is immutable`,
+      );
+    }
+    const frozen: FraudPolicyVersion = {
+      ...policy,
+      rules: policy.rules.map((r) => ({ ...r })),
+      createdAt: policy.createdAt ?? new Date(),
+    };
+    this.policyVersions.set(key, frozen);
+    return frozen;
+  }
+
+  /** Activate a registered policy version for future decisions. */
+  activatePolicyVersion(policyId: string, version: string): FraudPolicyVersion {
+    const policy = this.getPolicyVersion(policyId, version);
+    if (!policy) {
+      throw new Error(`Policy ${policyId} version ${version} not found`);
+    }
+    this.activePolicy = policy;
+    return policy;
+  }
+
+  getActivePolicy(): FraudPolicyVersion {
+    return this.activePolicy;
+  }
+
+  getPolicyVersion(policyId: string, version: string): FraudPolicyVersion | undefined {
+    return this.policyVersions.get(this.policyKey(policyId, version));
+  }
+
+  listPolicyVersions(policyId: string): FraudPolicyVersion[] {
+    return Array.from(this.policyVersions.values())
+      .filter((p) => p.policyId === policyId)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  }
+
+  getDecisionRecord(decisionId: string): PolicyDecisionRecord | undefined {
+    return this.decisionRecords.get(decisionId);
+  }
+
+  listDecisionRecords(filter?: {
+    entityId?: string;
+    policyId?: string;
+    policyVersion?: string;
+  }): PolicyDecisionRecord[] {
+    return Array.from(this.decisionRecords.values()).filter((d) => {
+      if (filter?.entityId && d.entityId !== filter.entityId) return false;
+      if (filter?.policyId && d.policyId !== filter.policyId) return false;
+      if (filter?.policyVersion && d.policyVersion !== filter.policyVersion) return false;
+      return true;
+    });
+  }
+
+  /**
+   * Deterministically replay a recorded decision against the exact policy
+   * version that produced it. Returns the recomputed score and whether it
+   * matches the recorded outcome.
+   */
+  replayDecision(decisionId: string): {
+    record: PolicyDecisionRecord;
+    replayed: FraudScore;
+    matches: boolean;
+  } {
+    const record = this.decisionRecords.get(decisionId);
+    if (!record) {
+      throw new Error(`Decision record ${decisionId} not found`);
+    }
+    const policy = this.getPolicyVersion(record.policyId, record.policyVersion);
+    if (!policy) {
+      throw new Error(
+        `Policy ${record.policyId} version ${record.policyVersion} not found for replay`,
+      );
+    }
+    const replayed = this.evaluateWithPolicy(
+      record.entityId,
+      record.entityType,
+      record.inputs,
+      policy,
+    );
+    const matches =
+      replayed.score === record.outcome.score &&
+      replayed.riskLevel === record.outcome.riskLevel &&
+      JSON.stringify(replayed.signals) === JSON.stringify(record.outcome.signals);
+    return { record, replayed, matches };
   }
 
   // ── Public API ─────────────────────────────────────────────────────────────
@@ -764,7 +929,23 @@ export class FraudDetectionService {
       }
     }
 
-    return this.buildScore(investmentId, 'investment', signals);
+    const inputs: Record<string, unknown> = {
+      amount,
+      investorId: investorId ?? null,
+      recentCount: investorId ? await this.countRecentInvestments(investorId) : 0,
+      accountAgeMs:
+        user && (investment as any).createdAt && (user as any).createdAt
+          ? new Date((investment as any).createdAt).getTime() -
+            new Date((user as any).createdAt).getTime()
+          : null,
+    };
+
+    return this.recordDecision(
+      investmentId,
+      'investment',
+      inputs,
+      this.buildScore(investmentId, 'investment', signals, this.activePolicy, inputs),
+    );
   }
 
   async scoreUser(userId: string): Promise<FraudScore> {
@@ -818,7 +999,18 @@ export class FraudDetectionService {
       });
     }
 
-    return this.buildScore(userId, 'user', signals);
+    const inputs: Record<string, unknown> = {
+      kycAttempts,
+      kycStatus: (user as any).kycStatus ?? null,
+      failedAuths,
+    };
+
+    return this.recordDecision(
+      userId,
+      'user',
+      inputs,
+      this.buildScore(userId, 'user', signals, this.activePolicy, inputs),
+    );
   }
 
   /** Batch-score all investments created in the last 24 hours. */
@@ -853,14 +1045,146 @@ export class FraudDetectionService {
 
   // ── Private ────────────────────────────────────────────────────────────────
 
+  private policyKey(policyId: string, version: string): string {
+    return `${policyId}@${version}`;
+  }
+
+  private async countRecentInvestments(investorId: string): Promise<number> {
+    const window = new Date(Date.now() - 60 * 60 * 1000);
+    return this.investmentRepo.count({
+      where: {
+        investorId,
+        createdAt: Between(window, new Date()) as any,
+      } as any,
+    });
+  }
+
+  /** Persist a decision record and attach its identifiers to the score. */
+  private recordDecision(
+    entityId: string,
+    entityType: 'investment' | 'user',
+    inputs: Record<string, unknown>,
+    score: FraudScore,
+  ): FraudScore {
+    this.decisionCounter += 1;
+    const decisionId = `fraud-decision-${this.decisionCounter}-${Date.now()}`;
+    const record: PolicyDecisionRecord = {
+      decisionId,
+      policyId: score.policyId ?? this.activePolicy.policyId,
+      policyVersion: score.policyVersion ?? this.activePolicy.version,
+      entityId,
+      entityType,
+      inputs: { ...inputs },
+      outcome: {
+        score: score.score,
+        riskLevel: score.riskLevel,
+        signals: score.signals.map((s) => ({ ...s })),
+      },
+      decidedAt: score.evaluatedAt,
+    };
+    this.decisionRecords.set(decisionId, record);
+    return { ...score, decisionId };
+  }
+
+  /**
+   * Pure evaluation of a decision from recorded inputs against a specific
+   * policy version. Used both for live scoring and deterministic replay.
+   */
+  private evaluateWithPolicy(
+    entityId: string,
+    entityType: 'investment' | 'user',
+    inputs: Record<string, unknown>,
+    policy: FraudPolicyVersion,
+  ): FraudScore {
+    const signals: FraudSignal[] = [];
+    const ruleWeight = (name: string): number =>
+      policy.rules.find((r) => r.name === name)?.weight ?? 0;
+    const ruleThreshold = (name: string, fallback: number): number =>
+      policy.rules.find((r) => r.name === name)?.threshold ?? fallback;
+
+    if (entityType === 'investment') {
+      const amount = Number(inputs.amount ?? 0);
+      const largeThreshold = ruleThreshold('LARGE_SINGLE_INVESTMENT', 500_000);
+      const elevatedThreshold = ruleThreshold('ELEVATED_INVESTMENT_AMOUNT', 100_000);
+      if (amount > largeThreshold) {
+        signals.push({
+          rule: 'LARGE_SINGLE_INVESTMENT',
+          weight: ruleWeight('LARGE_SINGLE_INVESTMENT'),
+          detail: `Investment amount $${amount.toLocaleString()} exceeds $${largeThreshold.toLocaleString()} threshold`,
+        });
+      } else if (amount > elevatedThreshold) {
+        signals.push({
+          rule: 'ELEVATED_INVESTMENT_AMOUNT',
+          weight: ruleWeight('ELEVATED_INVESTMENT_AMOUNT'),
+          detail: `Investment amount $${amount.toLocaleString()} exceeds $${elevatedThreshold.toLocaleString()} threshold`,
+        });
+      }
+
+      const recentCount = Number(inputs.recentCount ?? 0);
+      const rapidThreshold = ruleThreshold('RAPID_SUCCESSIVE_INVESTMENTS', 5);
+      if (recentCount >= rapidThreshold) {
+        signals.push({
+          rule: 'RAPID_SUCCESSIVE_INVESTMENTS',
+          weight: ruleWeight('RAPID_SUCCESSIVE_INVESTMENTS'),
+          detail: `${recentCount} investments from same investor within 1 hour`,
+        });
+      }
+
+      const accountAgeMs = inputs.accountAgeMs;
+      if (typeof accountAgeMs === 'number' && accountAgeMs < 24 * 60 * 60 * 1000) {
+        signals.push({
+          rule: 'NEW_ACCOUNT_HIGH_VALUE',
+          weight: ruleWeight('NEW_ACCOUNT_HIGH_VALUE'),
+          detail: `Account created ${Math.round(accountAgeMs / 3_600_000)}h before investment`,
+        });
+      }
+    } else {
+      const kycAttempts = Number(inputs.kycAttempts ?? 0);
+      const kycThreshold = ruleThreshold('REPEATED_KYC_SUBMISSIONS', 5);
+      if (kycAttempts > kycThreshold) {
+        signals.push({
+          rule: 'REPEATED_KYC_SUBMISSIONS',
+          weight: ruleWeight('REPEATED_KYC_SUBMISSIONS'),
+          detail: `${kycAttempts} KYC submission attempts detected`,
+        });
+      }
+
+      if (inputs.kycStatus !== 'verified' && Number(inputs.activeInvestments ?? 0) > 0) {
+        signals.push({
+          rule: 'UNVERIFIED_KYC_WITH_INVESTMENTS',
+          weight: ruleWeight('UNVERIFIED_KYC_WITH_INVESTMENTS'),
+          detail: `User has ${Number(inputs.activeInvestments)} active investment(s) without verified KYC`,
+        });
+      }
+
+      const failedAuths = Number(inputs.failedAuths ?? 0);
+      const authThreshold = ruleThreshold('EXCESSIVE_FAILED_AUTH', 10);
+      if (failedAuths >= authThreshold) {
+        signals.push({
+          rule: 'EXCESSIVE_FAILED_AUTH',
+          weight: ruleWeight('EXCESSIVE_FAILED_AUTH'),
+          detail: `${failedAuths} failed authentication attempts in last 24h`,
+        });
+      }
+    }
+
+    return this.buildScore(entityId, entityType, signals, policy, inputs);
+  }
+
   private buildScore(
     entityId: string,
     entityType: 'investment' | 'user',
     signals: FraudSignal[],
+    policy: FraudPolicyVersion = this.activePolicy,
+    inputs?: Record<string, unknown>,
   ): FraudScore {
     const score = Math.min(100, signals.reduce((s, sig) => s + sig.weight, 0));
     const riskLevel: RiskLevel =
-      score >= HIGH_THRESHOLD ? 'high' : score >= MEDIUM_THRESHOLD ? 'medium' : 'low';
+      score >= policy.highThreshold
+        ? 'high'
+        : score >= policy.mediumThreshold
+          ? 'medium'
+          : 'low';
 
     return {
       entityId,
@@ -869,6 +1193,9 @@ export class FraudDetectionService {
       riskLevel,
       signals,
       evaluatedAt: new Date(),
+      policyId: policy.policyId,
+      policyVersion: policy.version,
+      inputs: inputs ? { ...inputs } : undefined,
     };
   }
 }

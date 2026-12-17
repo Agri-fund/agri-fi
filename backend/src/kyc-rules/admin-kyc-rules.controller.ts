@@ -91,4 +91,56 @@ export class AdminKycRulesController {
   ) {
     return this.kycRulesService.deactivate(id, changeReason, req.user.id);
   }
+
+  @Get('decisions')
+  @ApiOperation({
+    summary: 'List KYC policy decisions with linked policy version and document',
+  })
+  @ApiResponse({ status: 200, description: 'Decision records' })
+  async listDecisions(
+    @Query('policyId') policyId?: string,
+    @Query('policyVersion') policyVersion?: string,
+    @Query('countryCode') countryCode?: string,
+    @Query('customerType') customerType?: KycCustomerType,
+    @Query('outcome') outcome?: string,
+    @Query('subjectId') subjectId?: string,
+  ) {
+    return this.kycRulesService.listDecisions({
+      policyId,
+      policyVersion,
+      countryCode,
+      customerType,
+      outcome,
+      subjectId,
+    });
+  }
+
+  @Get('decisions/:id')
+  @ApiOperation({
+    summary:
+      'Get a KYC policy decision with policy version, inputs, outcome and document link',
+  })
+  @ApiResponse({ status: 200, description: 'Decision record' })
+  async getDecision(@Param('id') id: string) {
+    return this.kycRulesService.getDecision(id);
+  }
+
+  @Get('decisions/:id/policy-document')
+  @ApiOperation({
+    summary: 'Get the policy document linked to a KYC policy decision',
+  })
+  @ApiResponse({ status: 200, description: 'Policy document link' })
+  async getDecisionPolicyDocument(@Param('id') id: string) {
+    return this.kycRulesService.getDecisionPolicyDocument(id);
+  }
+
+  @Post('decisions/:id/replay')
+  @ApiOperation({
+    summary:
+      'Deterministically replay a KYC policy decision against its recorded policy version',
+  })
+  @ApiResponse({ status: 200, description: 'Replay result' })
+  async replayDecision(@Param('id') id: string) {
+    return this.kycRulesService.replayDecision(id);
+  }
 }

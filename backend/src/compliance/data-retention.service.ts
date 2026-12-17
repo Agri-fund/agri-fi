@@ -12,6 +12,89 @@ export const NOTIFICATION_DAYS_BEFORE = 90;
 export const ANONYMISED_NAME = 'Anonymised User';
 export const ANONYMISED_EMAIL_DOMAIN = 'deleted.agri-fi';
 
+/**
+ * Configurable retention classes. Each class defines how long records of a
+ * given document/user type must be kept before they become eligible for
+ * deletion/anonymisation, and how far in advance administrative review
+ * warnings should be raised.
+ *
+ * See docs/compliance/data-retention.md for the full policy matrix.
+ */
+export interface RetentionClassConfig {
+  /** Stable identifier persisted on records and audit entries. */
+  name: string;
+  /** Human readable description of the policy. */
+  description: string;
+  /** Number of years a record must be retained. */
+  retentionYears: number;
+  /** Days before expiry at which an administrative review warning is raised. */
+  reviewWarningDaysBefore: number;
+  /** Document/user types governed by this class. */
+  appliesTo: string[];
+}
+
+export const DEFAULT_RETENTION_CLASSES: RetentionClassConfig[] = [
+  {
+    name: 'user_account',
+    description: 'Inactive user accounts and their profile PII.',
+    retentionYears: RETENTION_YEARS,
+    reviewWarningDaysBefore: NOTIFICATION_DAYS_BEFORE,
+    appliesTo: ['user'],
+  },
+  {
+    name: 'financial_records',
+    description: 'Investment and transaction records retained for tax/audit purposes.',
+    retentionYears: 10,
+    reviewWarningDaysBefore: NOTIFICATION_DAYS_BEFORE,
+    appliesTo: ['investment', 'transaction'],
+  },
+  {
+    name: 'kyc_documents',
+    description: 'Know-your-customer identity documents.',
+    retentionYears: 5,
+    reviewWarningDaysBefore: 60,
+    appliesTo: ['kyc_document', 'identity_document'],
+  },
+  {
+    name: 'support_correspondence',
+    description: 'Support tickets and correspondence.',
+    retentionYears: 3,
+    reviewWarningDaysBefore: 30,
+    appliesTo: ['support_ticket', 'message'],
+  },
+];
+
+export type LegalHoldAction = 'hold' | 'release';
+
+export interface LegalHoldAuditRecord {
+  id: string;
+  entityType: string;
+  entityId: string;
+  action: LegalHoldAction;
+  reason: string;
+  performedBy: string;
+  performedAt: Date;
+  retentionClass: string;
+}
+
+export interface NearExpiryWarning {
+  entityType: string;
+  entityId: string;
+  retentionClass: string;
+  expiresAt: Date;
+  daysUntilExpiry: number;
+  held: boolean;
+}
+
+export interface RetentionEvaluation {
+  entityType: string;
+  entityId: string;
+  retentionClass: string;
+  expiresAt: Date;
+  eligibleForDeletion: boolean;
+  blockedByLegalHold: boolean;
+}
+
 export interface RetentionCandidate {
   id: string;
   email: string;
@@ -31,6 +114,17 @@ export interface AnonymisationResult {
 export class DataRetentionService {
   private readonly logger = new Logger(DataRetentionService.name);
 
+  /** Configurable retention classes keyed by class name. */
+  private readonly retentionClasses = new Map<string, RetentionClassConfig>(
+    DEFAULT_RETENTION_CLASSES.map((c) => [c.name, c]),
+  );
+
+  /** In-memory legal hold registry keyed by `${entityType}:${entityId}`. */
+  private readonly legalHolds = new Map<string, { reason: string; heldAt: Date; heldBy: string }>();
+
+  /** Append-only audit trail of legal hold / release actions. */
+  private readonly legalHoldAudit: LegalHoldAuditRecord[] = [];
+
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
@@ -41,6 +135,190 @@ export class DataRetentionService {
     private readonly dataSource: DataSource,
     private readonly mailService: MailService,
   ) {}
+
+  /**
+   * Register or override a retention class at runtime.
+   */
+  configureRetentionClass(config: RetentionClassConfig): void {
+    this.retentionClasses.set(config.name, config);
+  }
+
+  /**
+   * List all configured retention classes.
+   */
+  getRetentionClasses(): RetentionClassConfig[] {
+    return Array.from(this.retentionClasses.values());
+  }
+
+  /**
+   * Resolve the retention class governing a given document/user type.
+   * Falls back to the user_account class when no explicit mapping exists.
+   */
+  resolveRetentionClass(entityType: string): RetentionClassConfig {
+    for (const config of this.retentionClasses.values()) {
+      if (config.appliesTo.includes(entityType)) {
+        return config;
+      }
+    }
+    return this.retentionClasses.get('user_account') ?? DEFAULT_RETENTION_CLASSES[0];
+  }
+
+  private holdKey(entityType: string, entityId: string): string {
+    return `${entityType}:${entityId}`;
+  }
+
+  /**
+   * Place a legal hold on an entity. Held records are never anonymised or
+   * deleted, regardless of their retention schedule.
+   */
+  async placeLegalHold(
+    entityType: string,
+    entityId: string,
+    reason: string,
+    performedBy: string,
+    now: Date = new Date(),
+  ): Promise<LegalHoldAuditRecord> {
+    const key = this.holdKey(entityType, entityId);
+    this.legalHolds.set(key, { reason, heldAt: now, heldBy: performedBy });
+
+    const retentionClass = this.resolveRetentionClass(entityType).name;
+    const record: LegalHoldAuditRecord = {
+      id: `${key}:hold:${now.getTime()}`,
+      entityType,
+      entityId,
+      action: 'hold',
+      reason,
+      performedBy,
+      performedAt: now,
+      retentionClass,
+    };
+    this.legalHoldAudit.push(Object.freeze(record));
+
+    await this.retentionLogRepository.save(
+      this.retentionLogRepository.create({
+        userId: entityType === 'user' ? entityId : undefined,
+        action: 'legal_hold',
+        performedAt: now,
+        reason: `Legal hold placed (${retentionClass}): ${reason}`,
+      }),
+    );
+
+    this.logger.log(`Legal hold placed on ${key} by ${performedBy}`);
+    return record;
+  }
+
+  /**
+   * Release a legal hold. The release itself is also recorded immutably.
+   */
+  async releaseLegalHold(
+    entityType: string,
+    entityId: string,
+    reason: string,
+    performedBy: string,
+    now: Date = new Date(),
+  ): Promise<LegalHoldAuditRecord> {
+    const key = this.holdKey(entityType, entityId);
+    this.legalHolds.delete(key);
+
+    const retentionClass = this.resolveRetentionClass(entityType).name;
+    const record: LegalHoldAuditRecord = {
+      id: `${key}:release:${now.getTime()}`,
+      entityType,
+      entityId,
+      action: 'release',
+      reason,
+      performedBy,
+      performedAt: now,
+      retentionClass,
+    };
+    this.legalHoldAudit.push(Object.freeze(record));
+
+    await this.retentionLogRepository.save(
+      this.retentionLogRepository.create({
+        userId: entityType === 'user' ? entityId : undefined,
+        action: 'legal_hold_released',
+        performedAt: now,
+        reason: `Legal hold released (${retentionClass}): ${reason}`,
+      }),
+    );
+
+    this.logger.log(`Legal hold released on ${key} by ${performedBy}`);
+    return record;
+  }
+
+  /**
+   * Whether an entity is currently under legal hold.
+   */
+  isUnderLegalHold(entityType: string, entityId: string): boolean {
+    return this.legalHolds.has(this.holdKey(entityType, entityId));
+  }
+
+  /**
+   * Return the immutable audit trail of legal hold and release actions.
+   */
+  getLegalHoldAuditTrail(): LegalHoldAuditRecord[] {
+    return [...this.legalHoldAudit];
+  }
+
+  /**
+   * Evaluate whether an entity may be deleted/anonymised given its retention
+   * class and legal hold state.
+   */
+  evaluateRetention(
+    entityType: string,
+    entityId: string,
+    referenceDate: Date,
+    now: Date = new Date(),
+  ): RetentionEvaluation {
+    const config = this.resolveRetentionClass(entityType);
+    const expiresAt = new Date(referenceDate);
+    expiresAt.setFullYear(expiresAt.getFullYear() + config.retentionYears);
+
+    const held = this.isUnderLegalHold(entityType, entityId);
+    const pastExpiry = expiresAt.getTime() <= now.getTime();
+
+    return {
+      entityType,
+      entityId,
+      retentionClass: config.name,
+      expiresAt,
+      eligibleForDeletion: pastExpiry && !held,
+      blockedByLegalHold: held,
+    };
+  }
+
+  /**
+   * Generate administrative review warnings for records approaching expiry.
+   * Held records are still reported but flagged as held.
+   */
+  findNearExpiryRecords(
+    records: Array<{ entityType: string; entityId: string; referenceDate: Date }>,
+    now: Date = new Date(),
+  ): NearExpiryWarning[] {
+    const warnings: NearExpiryWarning[] = [];
+
+    for (const record of records) {
+      const config = this.resolveRetentionClass(record.entityType);
+      const expiresAt = new Date(record.referenceDate);
+      expiresAt.setFullYear(expiresAt.getFullYear() + config.retentionYears);
+
+      const msUntilExpiry = expiresAt.getTime() - now.getTime();
+      const daysUntilExpiry = Math.ceil(msUntilExpiry / (1000 * 60 * 60 * 24));
+
+      if (daysUntilExpiry <= config.reviewWarningDaysBefore && daysUntilExpiry >= 0) {
+        warnings.push({
+          entityType: record.entityType,
+          entityId: record.entityId,
+          retentionClass: config.name,
+          expiresAt,
+          daysUntilExpiry,
+          held: this.isUnderLegalHold(record.entityType, record.entityId),
+        });
+      }
+    }
+
+    return warnings;
+  }
 
   /**
    * Compute the cutoff date for inactivity: NOW() - INTERVAL '7 years'.
@@ -134,6 +412,11 @@ export class DataRetentionService {
    * Anonymise a single user's PII and record the action in data_retention_log.
    */
   async anonymiseUser(user: RetentionCandidate, now: Date = new Date()): Promise<AnonymisationResult> {
+    if (this.isUnderLegalHold('user', user.id)) {
+      this.logger.warn(`Skipping anonymisation for user ${user.id}: under legal hold`);
+      throw new Error(`User ${user.id} is under legal hold and cannot be anonymised`);
+    }
+
     const anonymisedEmail = `anon_${user.id}@${ANONYMISED_EMAIL_DOMAIN}`;
 
     await this.dataSource.transaction(async (manager) => {
@@ -222,16 +505,39 @@ export class DataRetentionService {
       }
 
       const eligible = await this.findEligibleUsers(now);
+      let anonymisedCount = 0;
       for (const user of eligible) {
+        if (this.isUnderLegalHold('user', user.id)) {
+          this.logger.log(`Skipping user ${user.id}: under legal hold`);
+          continue;
+        }
         try {
           await this.anonymiseUser(user, now);
+          anonymisedCount += 1;
         } catch (err) {
           this.logger.error(`Failed to anonymise user ${user.id}: ${(err as Error).message}`);
         }
       }
 
+      const nearExpiry = this.findNearExpiryRecords(
+        eligible.map((u) => ({
+          entityType: 'user',
+          entityId: u.id,
+          referenceDate: u.lastLoginAt ?? now,
+        })),
+        now,
+      );
+      for (const warning of nearExpiry) {
+        this.logger.warn(
+          `Administrative review required: ${warning.entityType} ${warning.entityId} ` +
+            `(${warning.retentionClass}) expires in ${warning.daysUntilExpiry} days` +
+            (warning.held ? ' [LEGAL HOLD]' : ''),
+        );
+      }
+
       this.logger.log(
-        `Data retention job complete: notified=${toNotify.length}, anonymised=${eligible.length}`,
+        `Data retention job complete: notified=${toNotify.length}, anonymised=${anonymisedCount}, ` +
+          `nearExpiryWarnings=${nearExpiry.length}`,
       );
     } catch (err) {
       this.logger.error(`Data retention job failed: ${(err as Error).message}`);

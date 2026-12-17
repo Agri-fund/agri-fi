@@ -13,6 +13,33 @@ const DOCUMENT_TYPES: DocumentType[] = [
 ];
 const LOW_CONFIDENCE_THRESHOLD = 0.75;
 
+export type RetentionClassId = 'legal_agreements' | 'shipping_logistics' | 'regulatory_certificates' | 'warehouse_records' | 'operational_reports';
+
+export interface RetentionClassDefinition {
+  id: RetentionClassId;
+  label: string;
+  retentionDays: number;
+  reviewWarningDays: number;
+  documentTypes: DocumentType[];
+}
+
+export interface RetentionMetadata {
+  retentionClass: RetentionClassId;
+  retentionDays: number;
+  reviewWarningDays: number;
+  reviewAfter: string;
+  deleteAfter: string;
+  legalHold: boolean;
+  legalHoldId: string | null;
+  legalHoldReason: string | null;
+  legalHoldPlacedAt: string | null;
+  legalHoldPlacedBy: string | null;
+  legalHoldReleasedAt: string | null;
+  legalHoldReleasedBy: string | null;
+  reviewWarning: boolean;
+  reviewWarningAt: string | null;
+}
+
 export interface ClassificationResult {
   documentId: string;
   predictedType: DocumentType | null;
@@ -20,7 +47,50 @@ export interface ClassificationResult {
   needsReview: boolean;
   tags: string[];
   metadata: Record<string, unknown>;
+  retention: RetentionMetadata | null;
 }
+
+const DEFAULT_RETENTION_CLASSES: Record<RetentionClassId, RetentionClassDefinition> = {
+  legal_agreements: {
+    id: 'legal_agreements',
+    label: 'Legal agreements',
+    retentionDays: 3650,
+    reviewWarningDays: 90,
+    documentTypes: ['purchase_agreement'],
+  },
+  shipping_logistics: {
+    id: 'shipping_logistics',
+    label: 'Shipping and logistics',
+    retentionDays: 1825,
+    reviewWarningDays: 60,
+    documentTypes: ['bill_of_lading'],
+  },
+  regulatory_certificates: {
+    id: 'regulatory_certificates',
+    label: 'Regulatory certificates',
+    retentionDays: 3650,
+    reviewWarningDays: 90,
+    documentTypes: ['export_certificate'],
+  },
+  warehouse_records: {
+    id: 'warehouse_records',
+    label: 'Warehouse records',
+    retentionDays: 1825,
+    reviewWarningDays: 60,
+    documentTypes: ['warehouse_receipt'],
+  },
+  operational_reports: {
+    id: 'operational_reports',
+    label: 'Operational reports',
+    retentionDays: 1095,
+    reviewWarningDays: 30,
+    documentTypes: ['harvest_completion'],
+  },
+};
+
+const DEFAULT_RETENTION_CLASS_ID: RetentionClassId = 'operational_reports';
+const DAY_IN_MS = 24 * 60 * 60 * 1000;
+=======
 
 @Injectable()
 export class DocumentClassificationService {
@@ -63,6 +133,10 @@ export class DocumentClassificationService {
     }
 
     const extracted = this.extractMetadata(searchableText);
+    const effectiveType = prediction.type && prediction.confidence >= LOW_CONFIDENCE_THRESHOLD
+      ? prediction.type
+      : document.docType;
+    const retention = this.buildRetentionMetadata(effectiveType, document.metadata?.retention);
     const metadata = {
       ...(document.metadata ?? {}),
       classification: {
@@ -73,7 +147,7 @@ export class DocumentClassificationService {
       },
       extracted,
       tags: [...new Set([...(document.metadata?.tags as string[] ?? []), ...prediction.tags])],
-      retention: { archived: false, reviewAfter: this.retentionReviewDate(prediction.type) },
+      retention: { ...retention, archived: false },
     };
     await this.documentRepository.update(
       { id: document.id },
@@ -91,7 +165,55 @@ export class DocumentClassificationService {
       needsReview: prediction.confidence < LOW_CONFIDENCE_THRESHOLD,
       tags: metadata.tags as string[],
       metadata,
+      retention,
     };
+  }
+
+  getRetentionClasses(): RetentionClassDefinition[] {
+    return Object.values(DEFAULT_RETENTION_CLASSES).map((definition) => ({
+      ...definition,
+      retentionDays: this.configuredNumber(`RETENTION_${definition.id.toUpperCase()}_DAYS`, definition.retentionDays),
+      reviewWarningDays: this.configuredNumber(`RETENTION_${definition.id.toUpperCase()}_WARNING_DAYS`, definition.reviewWarningDays),
+      documentTypes: [...definition.documentTypes],
+    }));
+  }
+
+  getRetentionClassForType(type: DocumentType | null): RetentionClassDefinition {
+    const classes = this.getRetentionClasses();
+    const match = type ? classes.find((definition) => definition.documentTypes.includes(type)) : undefined;
+    return match ?? classes.find((definition) => definition.id === DEFAULT_RETENTION_CLASS_ID) ?? classes[0];
+  }
+
+  buildRetentionMetadata(type: DocumentType | null, existing?: Record<string, unknown>): RetentionMetadata {
+    const definition = this.getRetentionClassForType(type);
+    const now = Date.now();
+    const existingRetention = (existing ?? {}) as Partial<RetentionMetadata>;
+    const legalHold = Boolean(existingRetention.legalHold);
+    const reviewAfter = new Date(now + definition.retentionDays * DAY_IN_MS).toISOString();
+    const deleteAfter = new Date(now + definition.retentionDays * DAY_IN_MS).toISOString();
+    const reviewWarningAt = new Date(now + Math.max(definition.retentionDays - definition.reviewWarningDays, 0) * DAY_IN_MS).toISOString();
+    return {
+      retentionClass: definition.id,
+      retentionDays: definition.retentionDays,
+      reviewWarningDays: definition.reviewWarningDays,
+      reviewAfter,
+      deleteAfter,
+      legalHold,
+      legalHoldId: existingRetention.legalHoldId ?? null,
+      legalHoldReason: existingRetention.legalHoldReason ?? null,
+      legalHoldPlacedAt: existingRetention.legalHoldPlacedAt ?? null,
+      legalHoldPlacedBy: existingRetention.legalHoldPlacedBy ?? null,
+      legalHoldReleasedAt: existingRetention.legalHoldReleasedAt ?? null,
+      legalHoldReleasedBy: existingRetention.legalHoldReleasedBy ?? null,
+      reviewWarning: false,
+      reviewWarningAt,
+    };
+  }
+
+  private configuredNumber(key: string, fallback: number): number {
+    const raw = this.config.get<string | number>(key);
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
   }
 
   private classifyLocally(text: string, declaredType: DocumentType): { type: DocumentType | null; confidence: number; tags: string[] } {
@@ -121,8 +243,8 @@ export class DocumentClassificationService {
 
   private retentionReviewDate(type: DocumentType | null): string | null {
     if (!type) return null;
-    const reviewAfterDays = type === 'purchase_agreement' || type === 'export_certificate' ? 3650 : 1825;
-    return new Date(Date.now() + reviewAfterDays * 24 * 60 * 60 * 1000).toISOString();
+    const definition = this.getRetentionClassForType(type);
+    return new Date(Date.now() + definition.retentionDays * DAY_IN_MS).toISOString();
   }
 
   async provideFeedback(documentId: string, userId: string, correctedType: DocumentType, tags: string[] = []): Promise<ClassificationResult> {
@@ -132,6 +254,7 @@ export class DocumentClassificationService {
     const feedbackHistory = Array.isArray(document.metadata?.classificationFeedback)
       ? document.metadata.classificationFeedback as Array<Record<string, unknown>>
       : [];
+    const retention = this.buildRetentionMetadata(correctedType, document.metadata?.retention);
     const metadata = {
       ...(document.metadata ?? {}),
       classification: { type: correctedType, confidence: 1, needsReview: false, feedbackBy: userId, feedbackAt: new Date().toISOString() },
@@ -140,9 +263,10 @@ export class DocumentClassificationService {
         ...feedbackHistory,
         { predictedType: document.metadata?.classification?.type ?? null, correctedType, userId, createdAt: new Date().toISOString() },
       ].slice(-100),
+      retention: { ...retention, archived: false },
     };
     await this.documentRepository.update({ id: documentId, uploaderId: userId }, { docType: correctedType, metadata });
-    return { documentId, predictedType: correctedType, confidence: 1, needsReview: false, tags: metadata.tags as string[], metadata };
+    return { documentId, predictedType: correctedType, confidence: 1, needsReview: false, tags: metadata.tags as string[], metadata, retention };
   }
 
   async getSimilar(documentId: string, userId: string, limit = 10): Promise<Document[]> {

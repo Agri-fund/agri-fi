@@ -226,10 +226,48 @@ export class InvestmentsController {
 
   @Get('trade-deal/:tradeDealId')
   @UseGuards(TradeDealsGuard)
-  @ApiOperation({ summary: 'List all investments for a trade deal' })
+  @ApiOperation({
+    summary: 'List all investments for a trade deal',
+    description:
+      'Supports server-side pagination, stable sorting and filtering so the frontend can virtualize large (10,000+ row) datasets without loading every row (#1525).',
+  })
   @ApiParam({ name: 'tradeDealId', description: 'Trade deal UUID' })
   @ApiQuery({ name: 'page', required: false, example: 1 })
   @ApiQuery({ name: 'limit', required: false, example: 20 })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: [
+      'createdAt',
+      'updatedAt',
+      'amountUsd',
+      'tokenAmount',
+      'status',
+      'id',
+    ],
+    description: 'Column to sort by (stable tie-break on id)',
+  })
+  @ApiQuery({
+    name: 'sortOrder',
+    required: false,
+    enum: ['asc', 'desc'],
+    description: 'Sort direction',
+  })
+  @ApiQuery({
+    name: 'status',
+    required: false,
+    description: 'Filter by investment status',
+  })
+  @ApiQuery({
+    name: 'investorId',
+    required: false,
+    description: 'Filter by investor UUID',
+  })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description: 'Free-text search over investment identifiers',
+  })
   @ApiResponse({ status: 200, description: 'List of investments' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden' })
@@ -238,17 +276,60 @@ export class InvestmentsController {
     @Param('tradeDealId') tradeDealId: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortOrder') sortOrder?: string,
+    @Query('status') status?: string,
+    @Query('investorId') investorId?: string,
+    @Query('search') search?: string,
   ): Promise<PaginatedResult<any>> {
     return this.investmentsService.getInvestmentsByTradeDeal(tradeDealId, {
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
+      sortBy,
+      sortOrder,
+      status,
+      investorId,
+      search,
     });
   }
 
   @Get('my-investments')
-  @ApiOperation({ summary: "List the authenticated investor's investments" })
+  @ApiOperation({
+    summary: "List the authenticated investor's investments",
+    description:
+      'Supports server-side pagination, stable sorting and filtering so the frontend can virtualize large (10,000+ row) datasets without loading every row (#1525).',
+  })
   @ApiQuery({ name: 'page', required: false, example: 1 })
   @ApiQuery({ name: 'limit', required: false, example: 20 })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: [
+      'createdAt',
+      'updatedAt',
+      'amountUsd',
+      'tokenAmount',
+      'status',
+      'id',
+    ],
+    description: 'Column to sort by (stable tie-break on id)',
+  })
+  @ApiQuery({
+    name: 'sortOrder',
+    required: false,
+    enum: ['asc', 'desc'],
+    description: 'Sort direction',
+  })
+  @ApiQuery({
+    name: 'status',
+    required: false,
+    description: 'Filter by investment status',
+  })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description: 'Free-text search over investment identifiers',
+  })
   @ApiResponse({ status: 200, description: 'List of investments' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({
@@ -261,10 +342,18 @@ export class InvestmentsController {
     @Request() req: { user: { id: string } },
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortOrder') sortOrder?: string,
+    @Query('status') status?: string,
+    @Query('search') search?: string,
   ): Promise<PaginatedResult<any>> {
     return this.investmentsService.getInvestmentsByInvestor(req.user.id, {
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
+      sortBy,
+      sortOrder,
+      status,
+      search,
     });
   }
 

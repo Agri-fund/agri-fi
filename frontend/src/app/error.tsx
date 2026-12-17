@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import * as Sentry from "@sentry/nextjs";
 import Link from "next/link";
+import { VirtualizedTable } from "@/components/VirtualizedTable";
 
 export default function Error({
   error,
@@ -17,7 +18,11 @@ export default function Error({
   }, [error]);
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-canvas p-4">
+    <main
+      className="flex min-h-screen items-center justify-center bg-canvas p-4"
+      role="alert"
+      aria-live="assertive"
+    >
       <div className="w-full max-w-md rounded-xl border border-border bg-surface p-8 text-center shadow-card-lg">
         <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-secondary-muted text-3xl">
           🌾
@@ -32,6 +37,15 @@ export default function Error({
           We hit an unexpected error. Our team has been notified — please try
           again.
         </p>
+        <VirtualizedTable
+          columns={[]}
+          rows={[]}
+          getRowKey={(row: unknown) => String(row)}
+          ariaLabel="Application error details"
+          state="error"
+          errorMessage="We hit an unexpected error. Our team has been notified — please try again."
+          onRetry={reset}
+        />
         <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:justify-center">
           <button
             onClick={reset}
