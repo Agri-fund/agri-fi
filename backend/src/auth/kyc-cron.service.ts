@@ -74,7 +74,7 @@ export class KycCronService {
         const alreadySent = submission[alertField];
         // Trigger when we are within the window for this milestone and it hasn't been sent yet
         if (daysUntilExpiry <= days && !alreadySent) {
-          await this.sendReminder(submission, days);
+          await this.sendReminder(submission, days, alertField);
           remindedCount++;
           break; // Only one reminder per run per submission (most urgent unsent)
         }
@@ -93,7 +93,7 @@ export class KycCronService {
    */
   private async sendReminder(
     submission: KycSubmission,
-    alertType: string,
+    daysRemaining: ReminderDay,
     alertField: keyof KycSubmission,
   ): Promise<void> {
     const user = submission.user;
@@ -104,6 +104,8 @@ export class KycCronService {
       );
       return;
     }
+
+    const alertType = `kyc_expiry_${daysRemaining}d`;
 
     const resubmissionUrl = this.buildResubmissionUrl(user.id);
     const subject = `Action required: Your KYC document expires in ${daysRemaining} days`;
