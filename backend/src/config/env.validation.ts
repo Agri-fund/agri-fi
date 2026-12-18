@@ -83,6 +83,18 @@ export const envValidationSchema = Joi.object({
     otherwise: Joi.optional(),
   }),
   ESCROW_BATCH_SIZE: Joi.number().integer().min(1).max(95).default(95),
+  QUEUE_MAX_RETRIES: Joi.number().integer().min(1).max(20).default(3),
+  QUEUE_RETRY_BASE_DELAY_MS: Joi.number()
+    .integer()
+    .min(10)
+    .max(60_000)
+    .default(1000),
+  QUEUE_RETRY_MAX_DELAY_MS: Joi.number()
+    .integer()
+    .min(100)
+    .max(600_000)
+    .default(30_000),
+  QUEUE_RETRY_JITTER_RATIO: Joi.number().min(0).max(1).default(0.25),
   SENSOR_TEMP_MIN: Joi.number().default(-5),
   SENSOR_TEMP_MAX: Joi.number().default(45),
   SENSOR_HUMIDITY_MIN: Joi.number().default(20),

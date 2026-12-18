@@ -43,6 +43,14 @@ import { AuditService } from '../audit/audit.service';
 import { JwtPayload } from './jwt.strategy';
 import { sanitizeRedirectUrl } from './utils/redirect-sanitizer';
 import { OfacSanctionsCheckService } from './utils/ofac-sanctions-check';
+import {
+  BulkErrorCode,
+  BulkItemError,
+  BulkOperationCounts,
+  BulkOperationPagination,
+  BulkOperationStatus,
+  executeBulkOperation,
+} from '../common/bulk-operation';
 import { LoginLog } from '../database/entities/login-log.entity';
 import { AdminAction } from '../database/entities/admin-action.entity';
 import { authenticator } from 'otplib';
@@ -1723,11 +1731,35 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     reason?: string;
     adminId: string;
     adminRole?: string;
+    operationId?: string;
+    page?: number;
+    pageSize?: number;
+    chunkSize?: number;
   }): Promise<{
+    operationId: string;
+    status: BulkOperationStatus;
+    counts: BulkOperationCounts;
     processed: Array<{ userId: string; kycStatus: string }>;
-    failures: Array<{ userId: string; reason: string }>;
+    failures: Array<{
+      userId: string;
+      itemId: string;
+      errorCode: string;
+      reason: string;
+    }>;
+    duplicates: Array<{ userId: string; itemId: string; reason: string }>;
+    pagination?: BulkOperationPagination;
   }> {
-    const { userIds, action, reason, adminId, adminRole } = params;
+    const {
+      userIds,
+      action,
+      reason,
+      adminId,
+      adminRole,
+      operationId,
+      page,
+      pageSize,
+      chunkSize,
+    } = params;
 
     if (action === 'reject' && !reason?.trim()) {
       throw new BadRequestException(
@@ -1735,15 +1767,21 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    const processed: Array<{ userId: string; kycStatus: string }> = [];
-    const failures: Array<{ userId: string; reason: string }> = [];
+    const targetKycStatus = action === 'approve' ? 'verified' : 'rejected';
 
-    for (const userId of userIds) {
-      try {
+    const report = await executeBulkOperation<
+      string,
+      { userId: string; kycStatus: string }
+    >(userIds, {
+      operationId,
+      page,
+      pageSize,
+      chunkSize,
+      getItemId: (userId) => userId,
+      handler: async (userId) => {
         const user = await this.userRepo.findOne({ where: { id: userId } });
         if (!user) {
-          failures.push({ userId, reason: 'User not found.' });
-          continue;
+          throw new BulkItemError(BulkErrorCode.NOT_FOUND, 'User not found.');
         }
 
         const submission = await this.kycRepo.findOne({
@@ -1751,11 +1789,19 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           order: { createdAt: 'DESC' },
         });
         if (!submission) {
-          failures.push({
-            userId,
-            reason: 'No pending KYC submission found for this user.',
-          });
-          continue;
+          // Idempotent retry handling: if the user is already in the target
+          // KYC state, classify as duplicate rather than failing the retry.
+          if (user.kycStatus === targetKycStatus) {
+            return {
+              status: 'duplicate',
+              data: { userId, kycStatus: user.kycStatus },
+              reason: `User KYC is already ${targetKycStatus}.`,
+            };
+          }
+          throw new BulkItemError(
+            BulkErrorCode.INVALID_STATE,
+            'No pending KYC submission found for this user.',
+          );
         }
 
         if (action === 'approve') {
@@ -1807,56 +1853,68 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
             userId: user.id,
           });
 
-          processed.push({ userId, kycStatus: user.kycStatus });
-        } else {
-          submission.status = 'rejected';
-          await this.kycRepo.save(submission);
-
-          user.kycStatus = 'rejected';
-          await this.userRepo.save(user);
-
-          await this.adminActionRepo.save(
-            this.adminActionRepo.create({
-              adminId,
-              targetUserId: user.id,
-              action: 'reject_kyc',
-              payload: { submissionId: submission.id, bulk: true },
-              reason: reason ?? null,
-            }),
-          );
-
-          // Write individual audit log entry
-          await this.auditService?.logEvent({
-            actorId: adminId,
-            actorRole: adminRole ?? 'admin',
-            route: 'PATCH /admin/kyc/bulk',
-            statusCode: 200,
-            requestDetails: {
-              action: 'reject',
-              userId,
-              submissionId: submission.id,
-              reason,
-            },
-          });
-
-          this.queueService.emit('email.notification', {
-            type: 'kyc_rejected',
-            email: user.email,
-            userId: user.id,
-            reason,
-          });
-
-          processed.push({ userId, kycStatus: user.kycStatus });
+          return { userId, kycStatus: user.kycStatus };
         }
-      } catch (err: any) {
-        failures.push({
-          userId,
-          reason: err?.message ?? 'Unknown error.',
-        });
-      }
-    }
 
-    return { processed, failures };
+        submission.status = 'rejected';
+        await this.kycRepo.save(submission);
+
+        user.kycStatus = 'rejected';
+        await this.userRepo.save(user);
+
+        await this.adminActionRepo.save(
+          this.adminActionRepo.create({
+            adminId,
+            targetUserId: user.id,
+            action: 'reject_kyc',
+            payload: { submissionId: submission.id, bulk: true },
+            reason: reason ?? null,
+          }),
+        );
+
+        // Write individual audit log entry
+        await this.auditService?.logEvent({
+          actorId: adminId,
+          actorRole: adminRole ?? 'admin',
+          route: 'PATCH /admin/kyc/bulk',
+          statusCode: 200,
+          requestDetails: {
+            action: 'reject',
+            userId,
+            submissionId: submission.id,
+            reason,
+          },
+        });
+
+        this.queueService.emit('email.notification', {
+          type: 'kyc_rejected',
+          email: user.email,
+          userId: user.id,
+          reason,
+        });
+
+        return { userId, kycStatus: user.kycStatus };
+      },
+    });
+
+    return {
+      operationId: report.operationId,
+      status: report.status,
+      counts: report.counts,
+      processed: report.accepted.map((entry) => entry.data),
+      failures: report.rejected.map((failure) => ({
+        userId: failure.itemId,
+        itemId: failure.itemId,
+        errorCode: failure.errorCode,
+        reason: failure.reason,
+      })),
+      duplicates: report.duplicates.map((dup) => ({
+        userId: dup.itemId,
+        itemId: dup.itemId,
+        reason: dup.reason,
+      })),
+      ...(report.pagination ? { pagination: report.pagination } : {}),
+    };
   }
 
   // ── list users ─────────────────────────────────────────────────────────────

@@ -11,7 +11,8 @@ import {
 } from './queue.dlq.constants';
 import { QueueBackpressureService } from './queue-backpressure.service';
 
-export type QueueEventOutcome = 'published' | 'acked' | 'nacked' | 'retried' | 'dead_lettered';
+export type QueueEventOutcome =
+  'published' | 'acked' | 'nacked' | 'retried' | 'dead_lettered';
 
 export interface QueueDepth {
   queue: string;
@@ -22,6 +23,14 @@ export interface QueueDepth {
   deliverRate: number;
 }
 
+export interface QueueRetryMetrics {
+  totalRetries: number;
+  totalDeadLettered: number;
+  avgRetryDelayMs: number;
+  maxObservedDelayMs: number;
+  lastRetryDelayMs: number | null;
+}
+
 export interface QueueAnalyticsSnapshot {
   windowSeconds: number;
   counts: Record<QueueEventOutcome, number>;
@@ -30,6 +39,7 @@ export interface QueueAnalyticsSnapshot {
   avgProcessingMs: number;
   byPattern: Record<string, Record<QueueEventOutcome, number>>;
   depths: QueueDepth[];
+  retryMetrics: QueueRetryMetrics;
   backpressure?: import('./queue-backpressure.service').BackpressureStatus;
 }
 
@@ -38,6 +48,7 @@ interface Sample {
   pattern: string;
   outcome: QueueEventOutcome;
   durationMs?: number;
+  retryDelayMs?: number;
 }
 
 const emptyCounts = (): Record<QueueEventOutcome, number> => ({
@@ -69,14 +80,26 @@ export class QueueAnalyticsService {
       Number(this.config.get('QUEUE_ANALYTICS_WINDOW_SECONDS', 300)) * 1000;
   }
 
-  record(pattern: string, outcome: QueueEventOutcome, durationMs?: number): void {
-    this.samples.push({ at: Date.now(), pattern, outcome, durationMs });
+  record(
+    pattern: string,
+    outcome: QueueEventOutcome,
+    durationMs?: number,
+    retryDelayMs?: number,
+  ): void {
+    this.samples.push({
+      at: Date.now(),
+      pattern,
+      outcome,
+      durationMs,
+      retryDelayMs,
+    });
     this.prune();
   }
 
   private prune(): void {
     const cutoff = Date.now() - this.windowMs;
-    while (this.samples.length && this.samples[0].at < cutoff) this.samples.shift();
+    while (this.samples.length && this.samples[0].at < cutoff)
+      this.samples.shift();
   }
 
   getSnapshot(): QueueAnalyticsSnapshot {
@@ -85,6 +108,10 @@ export class QueueAnalyticsService {
     const byPattern: QueueAnalyticsSnapshot['byPattern'] = {};
     let durationTotal = 0;
     let durationCount = 0;
+    let retryDelayTotal = 0;
+    let retryDelayCount = 0;
+    let maxObservedDelayMs = 0;
+    let lastRetryDelayMs: number | null = null;
 
     for (const s of this.samples) {
       counts[s.outcome] += 1;
@@ -92,6 +119,14 @@ export class QueueAnalyticsService {
       if (s.durationMs !== undefined) {
         durationTotal += s.durationMs;
         durationCount += 1;
+      }
+      if (s.outcome === 'retried' && s.retryDelayMs !== undefined) {
+        retryDelayTotal += s.retryDelayMs;
+        retryDelayCount += 1;
+        if (s.retryDelayMs > maxObservedDelayMs) {
+          maxObservedDelayMs = s.retryDelayMs;
+        }
+        lastRetryDelayMs = s.retryDelayMs;
       }
     }
 
@@ -105,6 +140,14 @@ export class QueueAnalyticsService {
       avgProcessingMs: durationCount === 0 ? 0 : durationTotal / durationCount,
       byPattern,
       depths: this.depths,
+      retryMetrics: {
+        totalRetries: counts.retried,
+        totalDeadLettered: counts.dead_lettered,
+        avgRetryDelayMs:
+          retryDelayCount === 0 ? 0 : retryDelayTotal / retryDelayCount,
+        maxObservedDelayMs,
+        lastRetryDelayMs,
+      },
       backpressure: this.backpressure?.getStatus(),
     };
   }
@@ -115,17 +158,27 @@ export class QueueAnalyticsService {
       'RABBITMQ_MANAGEMENT_URL',
       'http://localhost:15672',
     );
-    const vhost = encodeURIComponent(this.config.get<string>('RABBITMQ_VHOST', '/'));
+    const vhost = encodeURIComponent(
+      this.config.get<string>('RABBITMQ_VHOST', '/'),
+    );
     const auth = {
       username: this.config.get<string>('RABBITMQ_USER', 'guest'),
       password: this.config.get<string>('RABBITMQ_PASSWORD', 'guest'),
     };
-    const queues = [MAIN_QUEUE_NAME, MAIN_QUEUE_DLQ, ESCROW_QUEUE_NAME, ESCROW_QUEUE_DLQ];
+    const queues = [
+      MAIN_QUEUE_NAME,
+      MAIN_QUEUE_DLQ,
+      ESCROW_QUEUE_NAME,
+      ESCROW_QUEUE_DLQ,
+    ];
 
     const results = await Promise.allSettled(
       queues.map(async (queue) => {
         const { data } = await firstValueFrom(
-          this.http.get(`${base}/api/queues/${vhost}/${encodeURIComponent(queue)}`, { auth }),
+          this.http.get(
+            `${base}/api/queues/${vhost}/${encodeURIComponent(queue)}`,
+            { auth },
+          ),
         );
         return {
           queue,
@@ -139,12 +192,17 @@ export class QueueAnalyticsService {
     );
 
     this.depths = results
-      .filter((r): r is PromiseFulfilledResult<QueueDepth> => r.status === 'fulfilled')
+      .filter(
+        (r): r is PromiseFulfilledResult<QueueDepth> =>
+          r.status === 'fulfilled',
+      )
       .map((r) => r.value);
 
     for (const d of this.depths) {
       if (d.queue.endsWith('.dlq') && d.ready > 0) {
-        this.logger.warn(`${d.ready} message(s) waiting in dead-letter queue ${d.queue}`);
+        this.logger.warn(
+          `${d.ready} message(s) waiting in dead-letter queue ${d.queue}`,
+        );
       }
     }
     return this.depths;
