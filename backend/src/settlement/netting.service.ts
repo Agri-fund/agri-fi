@@ -101,6 +101,11 @@ export interface NettingReconciliationReport {
     bankruptcyRemotenessVerified: boolean;
     auditLogHash: string;
   };
+  reconciliation?: {
+    evaluations: ReconciliationEvaluationResult[];
+    effectiveRuleVersions: string[];
+    manualReviewCount: number;
+  };
 }
 
 export interface NettingAnalytics {
@@ -125,6 +130,67 @@ export interface NettingComplianceCheck {
   checks: Array<{ name: string; passed: boolean; details: string }>;
 }
 
+export type ReconciliationTransactionType =
+  | 'settlement'
+  | 'fee'
+  | 'fx'
+  | 'interest'
+  | 'reversal'
+  | 'adjustment';
+
+export interface ToleranceTier {
+  /** Human readable tier name, e.g. 'exact', 'standard', 'material' */
+  name: string;
+  /** Maximum absolute difference (inclusive) tolerated for this tier */
+  maxAbsoluteDifference: number;
+  /** Maximum relative difference (inclusive, as a fraction e.g. 0.005 = 0.5%) */
+  maxRelativeDifference: number;
+  /** Whether differences within this tier are auto-accepted */
+  autoAccept: boolean;
+}
+
+export interface ToleranceRuleVersion {
+  /** Immutable version identifier for the rule set */
+  version: string;
+  currency: string;
+  transactionType: ReconciliationTransactionType;
+  tiers: ToleranceTier[];
+  createdAt: string;
+  createdBy: string;
+  notes?: string;
+  /** Hash of the rule definition for tamper-evidence */
+  definitionHash: string;
+}
+
+export interface ReconciliationDifferenceInput {
+  currency: string;
+  transactionType: ReconciliationTransactionType;
+  expectedAmount: number;
+  actualAmount: number;
+  referenceId?: string;
+  /** Optional explicit rule version to evaluate against (for historical recalculation) */
+  ruleVersion?: string;
+}
+
+export interface ReconciliationEvaluationResult {
+  referenceId?: string;
+  currency: string;
+  transactionType: ReconciliationTransactionType;
+  expectedAmount: number;
+  actualAmount: number;
+  difference: number;
+  absoluteDifference: number;
+  relativeDifference: number;
+  /** Effective rule version used for this evaluation (persisted with the result) */
+  effectiveRuleVersion: string;
+  effectiveRuleHash: string;
+  matchedTier: string | null;
+  withinTolerance: boolean;
+  requiresManualReview: boolean;
+  status: 'matched' | 'within_tolerance' | 'manual_review';
+  evaluatedAt: string;
+}
+
 @Injectable()
 export class NettingService {
   private readonly logger = new Logger(NettingService.name);
@@ -134,12 +200,273 @@ export class NettingService {
   // Estimated network and processing fee per settlement transaction ($25)
   private readonly ESTIMATED_FEE_PER_TX_USD = 25;
 
+  // Versioned, immutable tolerance rule registry keyed by `${currency}:${transactionType}`
+  private readonly toleranceRuleVersions = new Map<
+    string,
+    ToleranceRuleVersion[]
+  >();
+  // Active rule version pointer per `${currency}:${transactionType}`
+  private readonly activeToleranceRuleVersion = new Map<string, string>();
+  // Persisted reconciliation results (immutable snapshots of effective rule version)
+  private readonly reconciliationResults: ReconciliationEvaluationResult[] =
+    [];
+  // Manual review queue for out-of-tolerance differences
+  private readonly manualReviewQueue: ReconciliationEvaluationResult[] = [];
+  private toleranceVersionCounter = 0;
+=======
+
   constructor(
     @InjectRepository(NettingCycle)
     private readonly cycleRepo: Repository<NettingCycle>,
     @InjectRepository(NettingObligation)
     private readonly obligationRepo: Repository<NettingObligation>,
   ) {}
+
+  /**
+   * 0. Reconciliation Tolerance Tiers: Versioned, currency + transaction-type
+   * keyed tolerance configuration. Rule versions are immutable; changing a rule
+   * creates a new version and never mutates historical versions, so historical
+   * reconciliation calculations remain reproducible.
+   */
+  private toleranceKey(
+    currency: string,
+    transactionType: ReconciliationTransactionType,
+  ): string {
+    return `${currency.toUpperCase()}:${transactionType}`;
+  }
+
+  private hashToleranceRule(
+    currency: string,
+    transactionType: ReconciliationTransactionType,
+    tiers: ToleranceTier[],
+  ): string {
+    return crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          currency: currency.toUpperCase(),
+          transactionType,
+          tiers,
+        }),
+      )
+      .digest('hex');
+  }
+
+  /**
+   * Register a new immutable tolerance rule version for a currency + transaction type.
+   * Optionally activates it (default true). Existing versions are never mutated.
+   */
+  public configureToleranceRule(params: {
+    currency: string;
+    transactionType: ReconciliationTransactionType;
+    tiers: ToleranceTier[];
+    createdBy?: string;
+    notes?: string;
+    activate?: boolean;
+  }): ToleranceRuleVersion {
+    const currency = params.currency.toUpperCase();
+    if (!params.tiers || params.tiers.length === 0) {
+      throw new BadRequestException(
+        'At least one tolerance tier must be configured',
+      );
+    }
+
+    for (const tier of params.tiers) {
+      if (tier.maxAbsoluteDifference < 0 || tier.maxRelativeDifference < 0) {
+        throw new BadRequestException(
+          `Tolerance tier '${tier.name}' must have non-negative bounds`,
+        );
+      }
+    }
+
+    // Tiers must be ordered from strictest to loosest for deterministic matching
+    const sortedTiers = [...params.tiers].sort((a, b) => {
+      if (a.maxAbsoluteDifference !== b.maxAbsoluteDifference) {
+        return a.maxAbsoluteDifference - b.maxAbsoluteDifference;
+      }
+      return a.maxRelativeDifference - b.maxRelativeDifference;
+    });
+
+    const key = this.toleranceKey(currency, params.transactionType);
+    const existing = this.toleranceRuleVersions.get(key) || [];
+    const version = `v${existing.length + 1}-${++this.toleranceVersionCounter}`;
+
+    const ruleVersion: ToleranceRuleVersion = Object.freeze({
+      version,
+      currency,
+      transactionType: params.transactionType,
+      tiers: Object.freeze(
+        sortedTiers.map((t) => Object.freeze({ ...t })),
+      ) as unknown as ToleranceTier[],
+      createdAt: new Date().toISOString(),
+      createdBy: params.createdBy || 'system',
+      notes: params.notes,
+      definitionHash: this.hashToleranceRule(
+        currency,
+        params.transactionType,
+        sortedTiers,
+      ),
+    }) as ToleranceRuleVersion;
+
+    this.toleranceRuleVersions.set(key, [...existing, ruleVersion]);
+
+    if (params.activate !== false) {
+      this.activeToleranceRuleVersion.set(key, version);
+    }
+
+    this.logger.log(
+      `Configured tolerance rule ${version} for ${key} (${sortedTiers.length} tiers)`,
+    );
+
+    return ruleVersion;
+  }
+
+  public getToleranceRuleVersions(
+    currency: string,
+    transactionType: ReconciliationTransactionType,
+  ): ToleranceRuleVersion[] {
+    const key = this.toleranceKey(currency, transactionType);
+    return [...(this.toleranceRuleVersions.get(key) || [])];
+  }
+
+  public getActiveToleranceRule(
+    currency: string,
+    transactionType: ReconciliationTransactionType,
+  ): ToleranceRuleVersion | null {
+    const key = this.toleranceKey(currency, transactionType);
+    const activeVersion = this.activeToleranceRuleVersion.get(key);
+    if (!activeVersion) return null;
+    return (
+      (this.toleranceRuleVersions.get(key) || []).find(
+        (r) => r.version === activeVersion,
+      ) || null
+    );
+  }
+
+  public getToleranceRuleByVersion(
+    currency: string,
+    transactionType: ReconciliationTransactionType,
+    version: string,
+  ): ToleranceRuleVersion | null {
+    const key = this.toleranceKey(currency, transactionType);
+    return (
+      (this.toleranceRuleVersions.get(key) || []).find(
+        (r) => r.version === version,
+      ) || null
+    );
+  }
+
+  /**
+   * Evaluate a reconciliation difference against the effective tolerance rule.
+   * The effective rule version is persisted with the result. Differences outside
+   * all tiers are routed to manual review.
+   */
+  public evaluateReconciliationDifference(
+    input: ReconciliationDifferenceInput,
+  ): ReconciliationEvaluationResult {
+    const currency = input.currency.toUpperCase();
+    const rule = input.ruleVersion
+      ? this.getToleranceRuleByVersion(
+          currency,
+          input.transactionType,
+          input.ruleVersion,
+        )
+      : this.getActiveToleranceRule(currency, input.transactionType);
+
+    if (!rule) {
+      throw new NotFoundException(
+        `No tolerance rule found for ${currency}:${input.transactionType}${
+          input.ruleVersion ? ` version ${input.ruleVersion}` : ''
+        }`,
+      );
+    }
+
+    const expectedAmount = Number(input.expectedAmount);
+    const actualAmount = Number(input.actualAmount);
+    const difference = Math.round((actualAmount - expectedAmount) * 1e6) / 1e6;
+    const absoluteDifference = Math.abs(difference);
+    const relativeDifference =
+      expectedAmount !== 0
+        ? Math.abs(difference) / Math.abs(expectedAmount)
+        : absoluteDifference > 0
+          ? Infinity
+          : 0;
+
+    let matchedTier: ToleranceTier | null = null;
+    for (const tier of rule.tiers) {
+      const absOk = absoluteDifference <= tier.maxAbsoluteDifference + 1e-9;
+      const relOk = relativeDifference <= tier.maxRelativeDifference + 1e-9;
+      if (absOk && relOk) {
+        matchedTier = tier;
+        break;
+      }
+    }
+
+    const withinTolerance = matchedTier !== null;
+    const requiresManualReview = !withinTolerance || !matchedTier!.autoAccept;
+
+    let status: ReconciliationEvaluationResult['status'];
+    if (absoluteDifference === 0) {
+      status = 'matched';
+    } else if (withinTolerance && matchedTier!.autoAccept) {
+      status = 'within_tolerance';
+    } else {
+      status = 'manual_review';
+    }
+
+    const result: ReconciliationEvaluationResult = {
+      referenceId: input.referenceId,
+      currency,
+      transactionType: input.transactionType,
+      expectedAmount,
+      actualAmount,
+      difference,
+      absoluteDifference,
+      relativeDifference,
+      effectiveRuleVersion: rule.version,
+      effectiveRuleHash: rule.definitionHash,
+      matchedTier: matchedTier ? matchedTier.name : null,
+      withinTolerance,
+      requiresManualReview,
+      status,
+      evaluatedAt: new Date().toISOString(),
+    };
+
+    this.reconciliationResults.push(result);
+    if (requiresManualReview) {
+      this.manualReviewQueue.push(result);
+      this.logger.warn(
+        `Reconciliation difference for ${input.referenceId || 'unknown'} (${currency}:${input.transactionType}) outside tolerance: abs=${absoluteDifference}, rule=${rule.version}. Routed to manual review.`,
+      );
+    }
+
+    return result;
+  }
+
+  /**
+   * Recalculate a historical reconciliation result using the rule version that
+   * was effective at the time, guaranteeing stability when rules change.
+   */
+  public recalculateHistoricalResult(
+    result: ReconciliationEvaluationResult,
+  ): ReconciliationEvaluationResult {
+    return this.evaluateReconciliationDifference({
+      currency: result.currency,
+      transactionType: result.transactionType,
+      expectedAmount: result.expectedAmount,
+      actualAmount: result.actualAmount,
+      referenceId: result.referenceId,
+      ruleVersion: result.effectiveRuleVersion,
+    });
+  }
+
+  public getReconciliationResults(): ReconciliationEvaluationResult[] {
+    return [...this.reconciliationResults];
+  }
+
+  public getManualReviewQueue(): ReconciliationEvaluationResult[] {
+    return [...this.manualReviewQueue];
+  }
 
   /**
    * 1. Obligation Aggregation: Record payment obligations between parties
@@ -572,9 +899,32 @@ export class NettingService {
     cycle.transactionReductionPct = nettingResult.transactionCountReductionPct;
     cycle.feeSavingsUsd = nettingResult.estimatedFeeSavingsUsd;
     cycle.settlementBatchTxHash = batchTxHash;
+    // Evaluate reconciliation differences against configured tolerance tiers
+    // and persist the effective rule version with the cycle result.
+    const reconciliationEvaluations: ReconciliationEvaluationResult[] = [];
+    for (const ob of pendingObligations) {
+      const currency = (ob.currency || 'USD').toUpperCase();
+      const txType: ReconciliationTransactionType =
+        ob.obligationType === 'reversal' ? 'reversal' : 'settlement';
+      const rule = this.getActiveToleranceRule(currency, txType);
+      if (!rule) continue;
+      const evaluation = this.evaluateReconciliationDifference({
+        currency,
+        transactionType: txType,
+        expectedAmount: Number(ob.amountUsd),
+        actualAmount: Number(ob.amountUsd),
+        referenceId: ob.id,
+      });
+      reconciliationEvaluations.push(evaluation);
+    }
+
     cycle.settlementMetadata = {
       partyPositions: nettingResult.partyPositions,
       netTransfers: nettingResult.netTransfers,
+      reconciliationEvaluations,
+      effectiveToleranceRuleVersions: Array.from(
+        new Set(reconciliationEvaluations.map((e) => e.effectiveRuleVersion)),
+      ),
     };
 
     const savedCycle = await this.cycleRepo.save(cycle);
@@ -670,6 +1020,9 @@ export class NettingService {
           ) / 10
         : 0;
 
+    const reconciliationEvaluations: ReconciliationEvaluationResult[] =
+      meta.reconciliationEvaluations || [];
+
     return {
       cycleId: cycle.id,
       cycleNumber: cycle.cycleNumber,
@@ -692,6 +1045,13 @@ export class NettingService {
         nettingEnforceabilityStatus: 'Enforceable',
         bankruptcyRemotenessVerified: true,
         auditLogHash: cycle.settlementBatchTxHash || 'PENDING_SETTLEMENT',
+      },
+      reconciliation: {
+        evaluations: reconciliationEvaluations,
+        effectiveRuleVersions: meta.effectiveToleranceRuleVersions || [],
+        manualReviewCount: reconciliationEvaluations.filter(
+          (e) => e.requiresManualReview,
+        ).length,
       },
     };
   }

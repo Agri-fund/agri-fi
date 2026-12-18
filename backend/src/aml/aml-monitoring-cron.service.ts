@@ -4,6 +4,7 @@ import { AmlRulesService } from './aml-rules.service';
 import { TransactionMonitoringService } from './transaction-monitoring.service';
 import { SanctionsScreeningService } from './sanctions-screening.service';
 import { RegulatoryReportingService } from './regulatory-reporting.service';
+import { SanctionsReviewQueueService } from './sanctions-review-queue.service';
 
 /**
  * Scheduled AML work (#1217). Everything here is advisory: a job that throws
@@ -15,12 +16,14 @@ import { RegulatoryReportingService } from './regulatory-reporting.service';
 export class AmlMonitoringCronService {
   private readonly logger = new Logger(AmlMonitoringCronService.name);
   private sweepInFlight = false;
+  private slaScanInFlight = false;
 
   constructor(
     private readonly rulesService: AmlRulesService,
     private readonly monitoringService: TransactionMonitoringService,
     private readonly screeningService: SanctionsScreeningService,
     private readonly reportingService: RegulatoryReportingService,
+    private readonly reviewQueueService: SanctionsReviewQueueService,
   ) {}
 
   /**
@@ -74,6 +77,42 @@ export class AmlMonitoringCronService {
         `Scheduled re-screen failed: ${(error as Error).message}`,
         (error as Error).stack,
       );
+    }
+  }
+
+  /**
+   * Periodic SLA scan over the sanctions review queue (#1545). Open queue
+   * items are compared against the configured jurisdiction/risk-tier
+   * thresholds; breaches trigger escalation, operational alerts and audit
+   * events. Advisory like the other jobs: failures are logged and swallowed so
+   * the remaining scheduled AML work keeps running.
+   */
+  @Cron(CronExpression.EVERY_10_MINUTES)
+  async runReviewQueueSlaScan(): Promise<void> {
+    if (!this.monitoringService.isEnabled) return;
+    if (this.slaScanInFlight) {
+      this.logger.warn(
+        'Previous sanctions review queue SLA scan is still running; skipping this tick',
+      );
+      return;
+    }
+    this.slaScanInFlight = true;
+    try {
+      const summary = await this.reviewQueueService.scanSlaBreaches({
+        trigger: 'scheduled',
+      });
+      if (summary.breaches > 0) {
+        this.logger.warn(
+          `Sanctions review queue SLA scan: ${summary.breaches} breach(es) across ${summary.scanned} open item(s), ${summary.escalated} escalated`,
+        );
+      }
+    } catch (error) {
+      this.logger.error(
+        `Scheduled sanctions review queue SLA scan failed: ${(error as Error).message}`,
+        (error as Error).stack,
+      );
+    } finally {
+      this.slaScanInFlight = false;
     }
   }
 
