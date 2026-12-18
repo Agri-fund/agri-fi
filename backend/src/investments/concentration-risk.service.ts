@@ -1,7 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Investment, InvestmentStatus } from './entities/investment.entity';
+import { TradeDeal } from '../trade-deals/entities/trade-deal.entity';
 
 export interface ConcentrationBreakdown {
   /** Dimension being measured (commodity, region, or deal id). */
@@ -57,6 +58,9 @@ export class ConcentrationRiskService {
   constructor(
     @InjectRepository(Investment)
     private readonly investmentRepo: Repository<Investment>,
+    @Optional()
+    @InjectRepository(TradeDeal)
+    private readonly dealRepo?: Repository<TradeDeal>,
   ) {}
 
   async getConcentrationRisk(
@@ -71,6 +75,38 @@ export class ConcentrationRiskService {
     });
 
     return this.computeConcentration(investments, limits);
+  }
+
+  async checkConcentration(
+    investorId: string,
+    dealId: string,
+    amountUsd: number,
+  ): Promise<boolean> {
+    if (!this.dealRepo) {
+      throw new Error('TradeDeal repository is unavailable');
+    }
+
+    const deal = await this.dealRepo.findOne({ where: { id: dealId } });
+    if (!deal) {
+      throw new NotFoundException('Trade deal not found.');
+    }
+
+    const investments = await this.investmentRepo.find({
+      where: ACTIVE_STATUSES.map((s) => ({ investorId, status: s })),
+      relations: ['tradeDeal'],
+    });
+    const hypotheticalInvestment = {
+      investorId,
+      tradeDealId: dealId,
+      tradeDeal: deal,
+      amountUsd,
+    } as Investment;
+
+    const projected = this.computeConcentration([
+      ...investments,
+      hypotheticalInvestment,
+    ]);
+    return projected.alerts.length === 0;
   }
 
   /**
