@@ -17,9 +17,43 @@ export class ConfigValidationError extends Error {
     this.name = 'ConfigValidationError';
     this.invalidKeys = invalidKeys;
   }
+
+  const SECRET_ENV_VARS = new Set([
+    'JWT_SECRET',
+    'STELLAR_PLATFORM_SECRET',
+    'RABBITMQ_URL',
+    'REDIS_URL',
+    'ENCRYPTION_KEY',
+    'DATABASE_PASSWORD',
+    'DATABASE_URL',
+  ]);
+
+  /** Safe, value-free representation for startup diagnostics and operational logs. */
+  export function getEnvSchemaSummary(): Record<string, { required: boolean; secret: boolean }> {
+    return Object.fromEntries(
+      (REQUIRED_ENV_VARS as readonly string[])
+        .concat([
+          'NODE_ENV',
+          'STELLAR_NETWORK',
+          'DATABASE_POOL_MIN',
+          'DATABASE_POOL_MAX',
+          'HTTP_JSON_BODY_LIMIT_BYTES',
+          'HTTP_WEBHOOK_BODY_LIMIT_BYTES',
+          'HTTP_MULTIPART_FILE_LIMIT_BYTES',
+          'CLAM_SCAN_ENABLED',
+        ])
+        .map((key) => [
+          key,
+          { required: (REQUIRED_ENV_VARS as readonly string[]).includes(key), secret: SECRET_ENV_VARS.has(key) },
+        ]),
+    );
+  }
 }
 
 export const envValidationSchema = Joi.object({
+  NODE_ENV: Joi.string()
+    .valid('development', 'test', 'staging', 'production')
+    .default('development'),
   DATABASE_URL: Joi.string().required().trim(),
   JWT_SECRET: Joi.string().required().trim(),
   STELLAR_PLATFORM_SECRET: Joi.string().required().trim(),

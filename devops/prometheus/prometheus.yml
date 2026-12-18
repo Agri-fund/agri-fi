@@ -5,6 +5,7 @@ global:
 
 rule_files:
   - /etc/prometheus/alerts.yaml
+  - /etc/prometheus/alerts/core-user-journeys.alerts.yml
   # Self-healing infrastructure rules (#1194). Alerts in this file carry the
   # `self_healing: "true"` label so that the backend can turn them into
   # detected issues and remediate them automatically.

@@ -97,8 +97,13 @@ jobs:
       - name: Staging reversibility test
         if: env.NODE_ENV == 'staging'
         run: npm run migrate:test
+      - name: Staging retry verification
+        if: env.NODE_ENV == 'staging'
+        run: npm run migrate:up -- --no-backup
       - name: Execute migration
         run: npm run migrate:${{ github.event.inputs.command || 'up' }} -- --restore-on-fail
+      - name: Post-operation validation
+        run: npm run migrate:status
       - name: Upload pre-migration backup
         if: always()
         uses: actions/upload-artifact@v4
