@@ -1,4 +1,4 @@
-import { Controller, Get, UseGuards } from '@nestjs/common';
+import { Controller, Get, Optional, UseGuards } from '@nestjs/common';
 import {
   HealthCheckService,
   HealthCheck,
@@ -14,6 +14,7 @@ import { StellarHealthIndicator } from './stellar.health-indicator';
 import { RedisHealthIndicator } from './redis.health-indicator';
 import { DocumentScanHealthIndicator } from './document-scan.health-indicator';
 import { MetricsIpGuard } from '../metrics/metrics-ip.guard';
+import { SorobanService } from '../soroban/soroban.service';
 
 @ApiTags('health')
 @Controller({ path: 'health', version: '1' })
@@ -29,6 +30,7 @@ export class HealthController {
     private memory: MemoryHealthIndicator,
     private disk: DiskHealthIndicator,
     private config: ConfigService,
+    @Optional() private soroban?: SorobanService,
   ) {}
 
   private getDeploymentMetadata() {
@@ -75,6 +77,38 @@ export class HealthController {
   @ApiResponse({ status: 200, description: 'Process is alive' })
   checkLive() {
     return { status: 'ok', deployment: this.getDeploymentMetadata() };
+  }
+
+  @Get('blockchain')
+  @ApiOperation({
+    summary: 'On-chain contract pause status',
+    description:
+      'Reports pause state for configured Soroban campaign contracts.',
+  })
+  async checkBlockchain() {
+    if (!this.soroban) {
+      return this.addDeploymentMetadata({
+        status: 'unknown',
+        blockchain: { contracts: [] },
+      });
+    }
+
+    const configured = String(
+      this.config.get('SOROBAN_MONITORED_CONTRACT_IDS', ''),
+    )
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const contracts = await Promise.all(
+      configured.map((contractId) =>
+        this.soroban!.getContractPauseStatus(contractId),
+      ),
+    );
+    const paused = contracts.filter((contract) => contract.paused).length;
+    return this.addDeploymentMetadata({
+      status: paused > 0 ? 'paused' : 'ok',
+      blockchain: { paused, contracts },
+    });
   }
 
   @Get('ready')
