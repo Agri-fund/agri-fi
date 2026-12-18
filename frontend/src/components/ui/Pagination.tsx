@@ -39,25 +39,25 @@ export default function Pagination({
   return (
     <nav
       aria-label="Pagination"
-      className="flex justify-center items-center gap-2 mt-12"
+      className="mt-12 flex flex-wrap justify-center items-center gap-2 sm:gap-3"
     >
       <button
         type="button"
         disabled={atFirst}
         onClick={() => onChange(page - 1)}
-        className="btn-secondary px-4 py-2 disabled:opacity-40"
+        className="btn-secondary inline-flex min-h-[44px] min-w-[44px] items-center justify-center px-4 py-2 disabled:opacity-40"
         aria-label="Previous page"
       >
         ← Prev
       </button>
-      <div className="flex items-center gap-1">
+      <div className="flex flex-wrap items-center justify-center gap-2">
         {pages.map((p) => (
           <button
             key={p}
             type="button"
             onClick={() => onChange(p)}
             aria-current={p === page ? 'page' : undefined}
-            className={`w-9 h-9 rounded-xl text-sm font-semibold transition-all ${
+            className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 text-sm font-semibold transition-all ${
               p === page
                 ? 'bg-brand-600 text-white shadow-sm'
                 : 'text-slate-600 hover:bg-slate-100'
@@ -71,7 +71,7 @@ export default function Pagination({
         type="button"
         disabled={atLast}
         onClick={() => onChange(page + 1)}
-        className="btn-secondary px-4 py-2 disabled:opacity-40"
+        className="btn-secondary inline-flex min-h-[44px] min-w-[44px] items-center justify-center px-4 py-2 disabled:opacity-40"
         aria-label="Next page"
       >
         Next →

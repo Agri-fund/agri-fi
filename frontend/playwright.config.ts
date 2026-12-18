@@ -79,6 +79,86 @@ export default defineConfig({
           'Mozilla/5.0 (iPhone; CPU iPhone OS 15_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1',
       },
     },
+
+    /**
+     * Cross-timezone projects for date-only display tests (#1526).
+     *
+     * Each project pins the browser timezone so date-only values are verified
+     * against UTC, a negative offset, a positive offset, and DST boundaries.
+     */
+    {
+      name: 'timezone-utc',
+      testMatch: ['**/date-only-timezone.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        timezoneId: 'UTC',
+      },
+    },
+    {
+      name: 'timezone-america-los-angeles',
+      testMatch: ['**/date-only-timezone.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        timezoneId: 'America/Los_Angeles',
+      },
+    },
+    {
+      name: 'timezone-america-new-york',
+      testMatch: ['**/date-only-timezone.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        timezoneId: 'America/New_York',
+      },
+    },
+    {
+      name: 'timezone-europe-berlin',
+      testMatch: ['**/date-only-timezone.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        timezoneId: 'Europe/Berlin',
+      },
+    },
+    {
+      name: 'timezone-pacific-auckland',
+      testMatch: ['**/date-only-timezone.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        timezoneId: 'Pacific/Auckland',
+      },
+    },
+
+    /**
+     * Offline mutation projects (#1527): reconnect, conflict and cancellation.
+     */
+    {
+      name: 'offline-mutations',
+      testMatch: ['**/offline-mutations.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        // Offline tests drive connectivity via context.setOffline().
+        serviceWorkers: 'allow',
+      },
+    },
+
+    /**
+     * Print visual projects (#1528): portrait and landscape page output.
+     */
+    {
+      name: 'print-portrait',
+      testMatch: ['**/print-layouts.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: { width: 816, height: 1056 },
+      },
+    },
+    {
+      name: 'print-landscape',
+      testMatch: ['**/print-layouts.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: { width: 1056, height: 816 },
+      },
+    },
   ],
 
   /* Run your local dev server before starting the tests */

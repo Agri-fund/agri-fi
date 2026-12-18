@@ -9,10 +9,15 @@ import { defineConfig, devices } from '@playwright/test';
  *
  * Note: a real backend already listening on :3001 will make this fail to
  * start — stop it first.
+ *
+ * Mobile coverage (#1529): the `mobile-portrait` and `mobile-landscape`
+ * projects run the investment-controls spec at supported mobile widths to
+ * verify minimum touch target sizes, spacing between controls, zoom/text
+ * scaling, and touch-accessible alternatives for hover-only actions.
  */
 export default defineConfig({
   testDir: './tests/e2e',
-  testMatch: /investment-flow\.spec\.ts$/,
+  testMatch: /(investment-flow|investment-controls)\.spec\.ts$/,
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
@@ -24,7 +29,33 @@ export default defineConfig({
     baseURL: 'http://localhost:3000',
     trace: 'retain-on-failure',
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    {
+      name: 'chromium',
+      testIgnore: /investment-controls\.spec\.ts$/,
+      use: { ...devices['Desktop Chrome'] },
+    },
+    {
+      name: 'mobile-portrait',
+      testMatch: /investment-controls\.spec\.ts$/,
+      use: {
+        ...devices['Pixel 7'],
+        viewport: { width: 360, height: 800 },
+        hasTouch: true,
+        isMobile: true,
+      },
+    },
+    {
+      name: 'mobile-landscape',
+      testMatch: /investment-controls\.spec\.ts$/,
+      use: {
+        ...devices['Pixel 7 landscape'],
+        viewport: { width: 800, height: 360 },
+        hasTouch: true,
+        isMobile: true,
+      },
+    },
+  ],
   webServer: [
     {
       command: 'node tests/e2e/mocks/mock-backend.mjs',

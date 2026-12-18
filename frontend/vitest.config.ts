@@ -14,6 +14,9 @@ export default defineConfig({
     include: [
       "src/**/__tests__/**/*.{js,jsx,ts,tsx}",
       "src/**/*.{test,spec}.{js,jsx,ts,tsx}",
+      "src/**/date-only*.{test,spec}.{js,jsx,ts,tsx}",
+      "src/**/offline*.{test,spec}.{js,jsx,ts,tsx}",
+      "src/**/queue*.{test,spec}.{js,jsx,ts,tsx}",
     ],
     coverage: {
       provider: "v8",

@@ -6,6 +6,8 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { getAuthToken } from '@/lib/auth-token';
 import DashboardLayout from '@/components/DashboardLayout';
+import { formatDateOnly } from '@/lib/date-only';
+import { useOfflineQueue } from '@/lib/offline-queue';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? 'http://localhost:3001';
 
@@ -110,6 +112,7 @@ function PlanCard({
   onShare,
   backtest,
   loadingBacktest,
+  pending = false,
 }: {
   plan: AutoInvestPlan;
   onPause: (id: string) => void;
@@ -119,9 +122,12 @@ function PlanCard({
   onShare: (id: string, isPublic: boolean) => void;
   backtest?: BacktestResult;
   loadingBacktest: boolean;
+  pending?: boolean;
 }) {
   const nextRun = new Date(plan.nextRunAt);
-  const isOverdue = plan.status === 'active' && nextRun < new Date();
+  const isOverdue = plan.status === 'active' && !Number.isNaN(nextRun.getTime()) && nextRun < new Date();
+  const nextRunDisplay = formatDateOnly(plan.nextRunAt, { month: 'short', day: 'numeric', year: 'numeric' });
+  const lastRunDisplay = plan.lastRunAt ? formatDateOnly(plan.lastRunAt, { month: 'short', day: 'numeric' }) : null;
 
   return (
     <article
@@ -138,9 +144,16 @@ function PlanCard({
             <span className="text-base font-normal text-slate-500">/ {CADENCE_LABELS[plan.cadence]}</span>
           </p>
         </div>
-        <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium ${STATUS_COLORS[plan.status]}`}>
-          {plan.status.charAt(0).toUpperCase() + plan.status.slice(1)}
-        </span>
+        <div className="flex flex-col items-end gap-1">
+          <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium ${STATUS_COLORS[plan.status]}`}>
+            {plan.status.charAt(0).toUpperCase() + plan.status.slice(1)}
+          </span>
+          {pending && (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-100 text-amber-800" role="status">
+              Pending sync
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Details grid */}
@@ -177,16 +190,14 @@ function PlanCard({
         <div>
           <dt className="text-slate-500">Next Run</dt>
           <dd className={`${isOverdue ? 'text-amber-600 font-medium' : 'text-slate-800'}`}>
-            {nextRun.toLocaleDateString('en', { month: 'short', day: 'numeric', year: 'numeric' })}
+            {nextRunDisplay}
             {isOverdue && ' (overdue)'}
           </dd>
         </div>
         {plan.lastRunAt && (
           <div>
             <dt className="text-slate-500">Last Run</dt>
-            <dd className="text-slate-800">
-              {new Date(plan.lastRunAt).toLocaleDateString('en', { month: 'short', day: 'numeric' })}
-            </dd>
+            <dd className="text-slate-800">{lastRunDisplay}</dd>
           </div>
         )}
       </dl>
@@ -200,17 +211,17 @@ function PlanCard({
           <summary className="cursor-pointer">Version history</summary>
           <ol className="mt-2 space-y-1 pl-4">
             {plan.versionHistory.map(item => (
-              <li key={item.version}>v{item.version} · {new Date(item.createdAt).toLocaleDateString()}</li>
+              <li key={item.version}>v{item.version} · {formatDateOnly(item.createdAt)}</li>
             ))}
           </ol>
         </details>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <button type="button" onClick={() => onBacktest(plan.id)} disabled={loadingBacktest} className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 disabled:opacity-50">
+      <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+        <button type="button" onClick={() => onBacktest(plan.id)} disabled={loadingBacktest} className="min-h-11 min-w-11 rounded border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-50">
           {loadingBacktest ? 'Testing…' : 'Run backtest'}
         </button>
-        <button type="button" onClick={() => onShare(plan.id, !plan.isPublic)} className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700">
+        <button type="button" onClick={() => onShare(plan.id, !plan.isPublic)} className="min-h-11 min-w-11 rounded border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700">
           {plan.isPublic ? 'Stop sharing' : 'Share strategy'}
         </button>
       </div>
@@ -239,25 +250,25 @@ function PlanCard({
 
       {/* Actions */}
       {plan.status !== 'cancelled' && (
-        <div className="flex items-center gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 pt-1">
           {plan.status === 'active' ? (
             <button
               onClick={() => onPause(plan.id)}
-              className="flex-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 text-sm font-medium py-2 px-3 hover:bg-amber-100 transition-colors"
+              className="flex-1 min-h-11 min-w-11 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 text-sm font-medium py-2 px-3 hover:bg-amber-100 transition-colors"
             >
               Pause
             </button>
           ) : (
             <button
               onClick={() => onResume(plan.id)}
-              className="flex-1 rounded-lg border border-green-300 bg-green-50 text-green-700 text-sm font-medium py-2 px-3 hover:bg-green-100 transition-colors"
+              className="flex-1 min-h-11 min-w-11 rounded-lg border border-green-300 bg-green-50 text-green-700 text-sm font-medium py-2 px-3 hover:bg-green-100 transition-colors"
             >
               Resume
             </button>
           )}
           <button
             onClick={() => onCancel(plan.id)}
-            className="rounded-lg border border-red-200 bg-red-50 text-red-700 text-sm font-medium py-2 px-3 hover:bg-red-100 transition-colors"
+            className="min-h-11 min-w-11 rounded-lg border border-red-200 bg-red-50 text-red-700 text-sm font-medium py-2 px-3 hover:bg-red-100 transition-colors"
             aria-label={`Cancel plan ${plan.id.slice(0, 8)}`}
           >
             Cancel
@@ -483,7 +494,7 @@ function CreatePlanForm({
       <button
         type="submit"
         disabled={submitting}
-        className="w-full rounded-lg bg-brand-600 text-white text-sm font-medium py-2.5 px-4 hover:bg-brand-700 disabled:opacity-60 transition-colors"
+        className="w-full min-h-11 rounded-lg bg-brand-600 text-white text-sm font-medium py-2.5 px-4 hover:bg-brand-700 disabled:opacity-60 transition-colors"
         aria-busy={submitting}
       >
         {submitting ? 'Creating…' : 'Create Auto-Invest Plan'}
@@ -501,6 +512,7 @@ export default function AutoInvestPlansPage() {
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
+  const { isOnline, pendingIds, enqueue, cancel, syncError } = useOfflineQueue();
 
   const fetchPlans = useCallback(async () => {
     setLoading(true);
@@ -542,11 +554,18 @@ export default function AutoInvestPlansPage() {
   };
 
   const handleShare = async (id: string, isPublic: boolean) => {
+    const request = {
+      key: `share:${id}:${isPublic}`,
+      path: `/auto-invest/plans/${id}`,
+      method: 'PUT' as const,
+      body: { isPublic },
+    };
+    if (!isOnline) {
+      enqueue(request);
+      return;
+    }
     try {
-      await apiFetch(`/auto-invest/plans/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ isPublic }),
-      });
+      await apiFetch(request.path, { method: request.method, body: JSON.stringify(request.body) });
       await fetchPlans();
       const shared = await apiFetch<Array<Pick<AutoInvestPlan, 'id' | 'name' | 'version' | 'minimumExpectedRoi' | 'maxRiskScore'>>>('/auto-invest/plans/community');
       setCommunityStrategies(shared);
@@ -556,29 +575,52 @@ export default function AutoInvestPlansPage() {
   };
 
   const handlePause = async (id: string) => {
+    const request = {
+      key: `pause:${id}`,
+      path: `/auto-invest/plans/${id}/pause`,
+      method: 'PATCH' as const,
+      body: { paused: true },
+    };
+    if (!isOnline) {
+      enqueue(request);
+      return;
+    }
     try {
-      await apiFetch(`/auto-invest/plans/${id}/pause`, {
-        method: 'PATCH',
-        body: JSON.stringify({ paused: true }),
-      });
+      await apiFetch(request.path, { method: request.method, body: JSON.stringify(request.body) });
       fetchPlans();
     } catch {}
   };
 
   const handleResume = async (id: string) => {
+    const request = {
+      key: `resume:${id}`,
+      path: `/auto-invest/plans/${id}/pause`,
+      method: 'PATCH' as const,
+      body: { paused: false },
+    };
+    if (!isOnline) {
+      enqueue(request);
+      return;
+    }
     try {
-      await apiFetch(`/auto-invest/plans/${id}/pause`, {
-        method: 'PATCH',
-        body: JSON.stringify({ paused: false }),
-      });
+      await apiFetch(request.path, { method: request.method, body: JSON.stringify(request.body) });
       fetchPlans();
     } catch {}
   };
 
   const handleCancel = async (id: string) => {
     if (!confirm('Cancel this auto-invest plan? This cannot be undone.')) return;
+    const request = {
+      key: `cancel:${id}`,
+      path: `/auto-invest/plans/${id}`,
+      method: 'DELETE' as const,
+    };
+    if (!isOnline) {
+      enqueue(request);
+      return;
+    }
     try {
-      await apiFetch(`/auto-invest/plans/${id}`, { method: 'DELETE' });
+      await apiFetch(request.path, { method: request.method });
       fetchPlans();
     } catch {}
   };
@@ -600,7 +642,7 @@ export default function AutoInvestPlansPage() {
           </div>
           <button
             onClick={() => setShowForm(v => !v)}
-            className="rounded-lg bg-brand-600 text-white text-sm font-medium py-2 px-4 hover:bg-brand-700 transition-colors flex items-center gap-2"
+            className="min-h-11 min-w-11 rounded-lg bg-brand-600 text-white text-sm font-medium py-2 px-4 hover:bg-brand-700 transition-colors flex items-center gap-2"
             aria-expanded={showForm}
             aria-controls="create-plan-form"
           >
@@ -621,6 +663,29 @@ export default function AutoInvestPlansPage() {
             )}
           </button>
         </div>
+
+        {!isOnline && (
+          <div role="status" className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-800">
+            You are offline. Safe plan changes will be queued and synced when you reconnect.
+          </div>
+        )}
+        {pendingIds.length > 0 && (
+          <div role="status" className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-700 flex flex-wrap items-center justify-between gap-2">
+            <span>{pendingIds.length} change{pendingIds.length === 1 ? '' : 's'} pending sync</span>
+            <button
+              type="button"
+              onClick={() => cancel(pendingIds[pendingIds.length - 1])}
+              className="min-h-11 min-w-11 rounded border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700"
+            >
+              Cancel last queued change
+            </button>
+          </div>
+        )}
+        {syncError && (
+          <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
+            {syncError}
+          </div>
+        )}
 
         {/* Create form */}
         {showForm && (
@@ -668,7 +733,7 @@ export default function AutoInvestPlansPage() {
             <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide mb-3">Active ({activePlans.length})</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {activePlans.map(p => (
-                <PlanCard key={p.id} plan={p} onPause={handlePause} onResume={handleResume} onCancel={handleCancel} onBacktest={handleBacktest} onShare={handleShare} backtest={backtests[p.id]} loadingBacktest={!!backtestLoading[p.id]} />
+                <PlanCard key={p.id} plan={p} onPause={handlePause} onResume={handleResume} onCancel={handleCancel} onBacktest={handleBacktest} onShare={handleShare} backtest={backtests[p.id]} loadingBacktest={!!backtestLoading[p.id]} pending={pendingIds.some(k => k.endsWith(`:${p.id}`))} />
               ))}
             </div>
           </section>
@@ -680,7 +745,7 @@ export default function AutoInvestPlansPage() {
             <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide mb-3">Paused ({pausedPlans.length})</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {pausedPlans.map(p => (
-                <PlanCard key={p.id} plan={p} onPause={handlePause} onResume={handleResume} onCancel={handleCancel} onBacktest={handleBacktest} onShare={handleShare} backtest={backtests[p.id]} loadingBacktest={!!backtestLoading[p.id]} />
+                <PlanCard key={p.id} plan={p} onPause={handlePause} onResume={handleResume} onCancel={handleCancel} onBacktest={handleBacktest} onShare={handleShare} backtest={backtests[p.id]} loadingBacktest={!!backtestLoading[p.id]} pending={pendingIds.some(k => k.endsWith(`:${p.id}`))} />
               ))}
             </div>
           </section>
@@ -692,7 +757,7 @@ export default function AutoInvestPlansPage() {
             <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide mb-3">Cancelled ({cancelledPlans.length})</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 opacity-60">
               {cancelledPlans.map(p => (
-                <PlanCard key={p.id} plan={p} onPause={handlePause} onResume={handleResume} onCancel={handleCancel} onBacktest={handleBacktest} onShare={handleShare} backtest={backtests[p.id]} loadingBacktest={!!backtestLoading[p.id]} />
+                <PlanCard key={p.id} plan={p} onPause={handlePause} onResume={handleResume} onCancel={handleCancel} onBacktest={handleBacktest} onShare={handleShare} backtest={backtests[p.id]} loadingBacktest={!!backtestLoading[p.id]} pending={pendingIds.some(k => k.endsWith(`:${p.id}`))} />
               ))}
             </div>
           </section>
@@ -706,7 +771,7 @@ export default function AutoInvestPlansPage() {
             <p className="text-slate-400 text-sm mt-1">Create a strategy to receive alerts when open deals match your criteria.</p>
             <button
               onClick={() => setShowForm(true)}
-              className="mt-4 rounded-lg bg-brand-600 text-white text-sm font-medium py-2 px-6 hover:bg-brand-700 transition-colors"
+              className="mt-4 min-h-11 rounded-lg bg-brand-600 text-white text-sm font-medium py-2 px-6 hover:bg-brand-700 transition-colors"
             >
               Create First Plan
             </button>

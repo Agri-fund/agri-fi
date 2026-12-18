@@ -6,6 +6,7 @@ import DashboardLayout from '../../../../../components/DashboardLayout';
 import { apiClient, Investment } from '../../../../../lib/api';
 import { InvestmentTaxData } from '../../../../../lib/tax/tax-calculator';
 import { JurisdictionCode } from '../../../../../lib/tax/jurisdictions';
+import { normalizeDateOnly } from '../../../../../lib/date-only';
 
 // Dynamically import the heavy dashboard to keep initial bundle small
 const TaxAutomationDashboard = dynamic(
@@ -41,17 +42,19 @@ export default function TaxDashboardPage() {
 
         if (!active) return;
 
-        // Map API investments to tax calculation format
+        // Map API investments to tax calculation format.
+        // Date-only fields are normalized through the shared timezone-independent
+        // utility so they never shift a day across locales/timezones.
         const mapped: InvestmentTaxData[] = (data as Investment[]).map((inv) => ({
           dealId: inv.deal?.id ?? inv.id,
           dealName: inv.deal?.title ?? 'Unknown Deal',
           investedAmount: Number(inv.amount_invested) ?? 0,
           returnAmount: Number(inv.actual_return_usd ?? inv.expected_return_usd ?? 0),
           feesUsd: 0, // Platform fees handled separately
-          purchaseDate: inv.created_at ?? new Date().toISOString(),
+          purchaseDate: normalizeDateOnly(inv.created_at),
           saleDate:
             inv.status === 'completed'
-              ? inv.deal?.delivery_date ?? new Date().toISOString()
+              ? normalizeDateOnly(inv.deal?.delivery_date)
               : undefined,
           status: (inv.status as InvestmentTaxData['status']) ?? 'pending',
           currency: 'USD',
