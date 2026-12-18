@@ -4,8 +4,10 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { StellarService, SEQUENCE_REDIS_CLIENT } from './stellar.service';
 import { Sep12Service } from './sep12.service';
 import { Sep24Service } from './sep24.service';
+import { WithdrawalReconciliationService } from './withdrawal-reconciliation.service';
 import { TransactionLog } from '../database/entities/transaction-log.entity';
 import { Sep24Transaction } from './entities/sep24-transaction.entity';
+import { WithdrawalSettlementItem } from './entities/withdrawal-settlement-item.entity';
 import { PricesService, PRICE_REDIS_CLIENT } from './prices.service';
 import { FxRateService, FX_REDIS_CLIENT } from './fx-rate.service';
 import { RedisConfig } from '../config/redis.config';
@@ -57,6 +59,7 @@ const sequenceRedisClientFactory = {
       TransactionLog,
       StellarHistory,
       Sep24Transaction,
+      WithdrawalSettlementItem,
       User,
       KycSubmission,
       UnrecognisedPayment,
@@ -73,6 +76,7 @@ const sequenceRedisClientFactory = {
     StellarQueriesService,
     Sep12Service,
     Sep24Service,
+    WithdrawalReconciliationService,
     PricesService,
     FxRateService,
     StellarArchiverService,
@@ -87,6 +91,7 @@ const sequenceRedisClientFactory = {
   exports: [
     StellarService,
     Sep24Service,
+    WithdrawalReconciliationService,
     PricesService,
     FxRateService,
     KmsService,

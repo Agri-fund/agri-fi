@@ -1,4 +1,5 @@
 import { ConsoleLogger, Injectable, LogLevel } from '@nestjs/common';
+import { redactString, redactValue } from '../logging/log-redaction';
 
 @Injectable()
 export class CustomLogger extends ConsoleLogger {
@@ -12,19 +13,24 @@ export class CustomLogger extends ConsoleLogger {
     contextMessage: string,
     timestampDiff: string,
   ): string {
+    const sanitizedMessage =
+      typeof message === 'string'
+        ? redactString(message)
+        : redactValue(message);
+
     if (this.isProd) {
       return (
         JSON.stringify({
           timestamp: new Date().toISOString(),
           level: logLevel,
           context: this.context ?? contextMessage.replace(/[[\]]/g, '').trim(),
-          message,
+          message: sanitizedMessage,
         }) + '\n'
       );
     }
     return super.formatMessage(
       logLevel,
-      message,
+      sanitizedMessage,
       pidMessage,
       formattedLogLevel,
       contextMessage,

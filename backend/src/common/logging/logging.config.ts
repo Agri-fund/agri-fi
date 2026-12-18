@@ -1,4 +1,12 @@
 import { Params } from 'nestjs-pino';
+import {
+  PINO_REDACT_PATHS,
+  REDACTED_PLACEHOLDER,
+  redactError,
+  redactString,
+  redactValue,
+  sanitizeUrl,
+} from './log-redaction';
 
 /**
  * Safely check if pino-pretty is available.
@@ -57,12 +65,29 @@ export const loggingConfig: Params = {
       version: process.env.npm_package_version || '0.1.0',
     },
 
-    // Request / response serializers.  traceId is promoted to the top-level
+    // Fast-path Pino field redaction for sensitive headers and properties (#1491).
+    redact: {
+      paths: PINO_REDACT_PATHS,
+      censor: REDACTED_PLACEHOLDER,
+    },
+
+    // Deep redaction hook ensuring nested objects, dynamic keys, tokens,
+    // document IDs, and inline secrets in log messages/stack traces are scrubbed.
+    hooks: {
+      logMethod(inputArgs: unknown[], method: (...args: unknown[]) => void) {
+        const sanitized = inputArgs.map((arg) =>
+          typeof arg === 'string' ? redactString(arg) : redactValue(arg),
+        );
+        return method.apply(this, sanitized);
+      },
+    },
+
+    // Request / response / error serializers.  traceId is promoted to the top-level
     // inside genReqId / customProps so it surfaces on every HTTP log record.
     serializers: {
       req: (req) => ({
         method: req.method,
-        url: req.url,
+        url: typeof req.url === 'string' ? sanitizeUrl(req.url) : req.url,
         traceId: req.traceId,
         // Keep correlationId for backwards-compat with existing dashboards.
         correlationId: req.correlationId ?? req.traceId,
@@ -71,6 +96,7 @@ export const loggingConfig: Params = {
       res: (res) => ({
         statusCode: res.statusCode,
       }),
+      err: (err) => redactError(err),
     },
 
     // Promote traceId onto the root of every HTTP access log record so

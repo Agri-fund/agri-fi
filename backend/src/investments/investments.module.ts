@@ -8,6 +8,7 @@ import { FeeConfigurationController } from './fee-configuration.controller';
 import { CurrencyConverterService } from './currency-converter.service';
 import { Investment } from './entities/investment.entity';
 import { InvestmentEvent } from './entities/investment-event.entity';
+import { InvestmentBalanceSnapshot } from './entities/investment-balance-snapshot.entity';
 import { SecondaryTrade } from './entities/secondary-trade.entity';
 import { SecondaryOrder } from './entities/secondary-order.entity';
 import { AutoInvestPlan } from './entities/auto-invest-plan.entity';
@@ -20,6 +21,7 @@ import { ReferralModule } from '../auth/referral.module';
 import { AuthModule } from '../auth/auth.module';
 import { FeeCalculatorService } from './fee-calculator.service';
 import { InvestmentEventStore } from './investment-event-store.service';
+import { InvestmentBalanceSnapshotService } from './investment-balance-snapshot.service';
 import { MarketplaceSettlementService } from './marketplace-settlement.service';
 import { MarketplaceSettlementController } from './marketplace-settlement.controller';
 import { TaxReportService } from './tax-report.service';
@@ -45,6 +47,7 @@ import { KycModule } from '../kyc/kyc.module';
     TypeOrmModule.forFeature([
       Investment,
       InvestmentEvent,
+      InvestmentBalanceSnapshot,
       SecondaryTrade,
       SecondaryOrder,
       AutoInvestPlan,
@@ -80,6 +83,7 @@ import { KycModule } from '../kyc/kyc.module';
     InvestmentsService,
     PortfolioSummaryService,
     InvestmentEventStore,
+    InvestmentBalanceSnapshotService,
     FeeCalculatorService,
     FeeConfigurationService,
     CurrencyConverterService,
@@ -97,6 +101,7 @@ import { KycModule } from '../kyc/kyc.module';
   exports: [
     InvestmentsService,
     InvestmentEventStore,
+    InvestmentBalanceSnapshotService,
     FeeCalculatorService,
     FeeConfigurationService,
     CurrencyConverterService,
