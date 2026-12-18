@@ -58,11 +58,33 @@ describe('PublicApiController (Issue #1014)', () => {
   });
 
   it('lists deals with pagination metadata', async () => {
-    const result = await controller.listDeals({ limit: 10, offset: 0 });
+    const result = await controller.listDeals(
+      { limit: 10, offset: 0 },
+      { apiKey: { resourceIds: ['deal-1'] } },
+    );
     expect(result.object).toBe('list');
     expect(result.data).toHaveLength(1);
     expect(result.pagination.total).toBe(1);
     expect(result.pagination.hasMore).toBe(false);
+  });
+
+  it('does not return deals outside the API key resource grants', async () => {
+    tradeDealsService.searchDeals.mockResolvedValue({
+      data: [
+        { id: 'deal-1', title: 'Allowed Deal' },
+        { id: 'deal-2', title: 'Unallowed Deal' },
+      ],
+      total: 2,
+    });
+
+    const result = await controller.listDeals(
+      { limit: 10, offset: 0 },
+      { apiKey: { resourceIds: ['deal-1'] } },
+    );
+
+    expect(result.data).toEqual([{ id: 'deal-1', title: 'Allowed Deal' }]);
+    expect(result.pagination.total).toBe(1);
+    expect(JSON.stringify(result)).not.toContain('Unallowed Deal');
   });
 
   it('retrieves single deal detail by ID', async () => {
@@ -82,7 +104,9 @@ describe('PublicApiController (Issue #1014)', () => {
   });
 
   it('lists active webhook subscriptions', async () => {
-    const subs = await controller.listWebhooks();
+    const subs = await controller.listWebhooks({
+      apiKey: { resourceIds: ['sub-1'] },
+    });
     expect(subs.object).toBe('list');
     expect(subs.data).toHaveLength(1);
   });

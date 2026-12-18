@@ -230,6 +230,23 @@ export class User {
   @Column({ name: 'email_verification_token', nullable: true })
   emailVerificationToken: string | null;
 
+  @Exclude()
+  @Column({
+    name: 'password_reset_token_hash',
+    type: 'varchar',
+    length: 64,
+    nullable: true,
+  })
+  passwordResetTokenHash: string | null;
+
+  @Exclude()
+  @Column({
+    name: 'password_reset_expires_at',
+    type: 'timestamptz',
+    nullable: true,
+  })
+  passwordResetExpiresAt: Date | null;
+
   // #1414 — pending email change (verified before it becomes the live email)
   @Column({ name: 'email_pending', type: 'varchar', nullable: true })
   @ApiProperty({

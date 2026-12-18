@@ -8,8 +8,20 @@ import {
 import { ApiProperty } from '@nestjs/swagger';
 import { Exclude } from 'class-transformer';
 
-export type ApiKeyScope =
-  'read:deals' | 'write:investments' | 'read:reports' | 'webhook:manage';
+export const API_KEY_SCOPES = [
+  'read:deals',
+  'write:deals',
+  'read:investments',
+  'write:investments',
+  'read:reports',
+  'write:reports',
+  'read:webhooks',
+  'write:webhooks',
+  'read:usage',
+  'webhook:manage',
+] as const;
+
+export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 
 @Entity('api_keys')
 export class ApiKey {
@@ -46,6 +58,13 @@ export class ApiKey {
     example: ['read:deals', 'write:investments'],
   })
   scopes: ApiKeyScope[];
+
+  @Column({ name: 'resource_ids', type: 'simple-array', default: '' })
+  @ApiProperty({
+    description: 'Resource identifiers this key can access',
+    example: ['deal-uuid-1', 'deal-uuid-2'],
+  })
+  resourceIds: string[];
 
   @Column({ name: 'last_used_at', type: 'timestamptz', nullable: true })
   @ApiProperty({
