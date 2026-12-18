@@ -100,17 +100,17 @@ class MetricsCollector implements OnApplicationBootstrap {
     makeCounterProvider({
       name: 'http_requests_total',
       help: 'Total number of HTTP requests, labelled by method, route and status code.',
-      labelNames: ['method', 'route', 'status_code'],
+      labelNames: ['method', 'route', 'status_code', 'environment', 'journey'],
     }),
     makeCounterProvider({
       name: 'http_request_errors_total',
       help: 'Total number of HTTP requests that returned a 4xx/5xx response.',
-      labelNames: ['method', 'route', 'status_code'],
+      labelNames: ['method', 'route', 'status_code', 'environment', 'journey'],
     }),
     makeHistogramProvider({
       name: 'http_request_duration_seconds',
       help: 'HTTP request duration in seconds, labelled by method, route and status code.',
-      labelNames: ['method', 'route', 'status_code'],
+      labelNames: ['method', 'route', 'status_code', 'environment', 'journey'],
       buckets: [0.01, 0.05, 0.1, 0.3, 0.5, 1, 2, 5],
     }),
 

@@ -4,6 +4,7 @@ import {
   ConfigValidationError,
   envValidationSchema,
   REQUIRED_ENV_VARS,
+  getEnvSchemaSummary,
   validateEnvironment,
 } from './env.validation';
 
@@ -23,6 +24,13 @@ describe('validateEnvironment', () => {
 
   it('accepts all required environment variables', () => {
     expect(() => validateEnvironment({ ...required })).not.toThrow();
+  });
+
+  it('reports allowed configuration fields without secret values', () => {
+    const summary = getEnvSchemaSummary();
+    expect(summary.JWT_SECRET).toEqual({ required: true, secret: true });
+    expect(summary.NODE_ENV).toEqual({ required: false, secret: false });
+    expect(JSON.stringify(summary)).not.toContain('test-secret');
   });
 
   it.each(REQUIRED_ENV_VARS)(

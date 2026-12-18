@@ -34,9 +34,17 @@ export class MetricsInterceptor implements NestInterceptor {
     // Prefer the matched route pattern over the raw URL to bound label cardinality.
     const route: string =
       req.route?.path ?? req.url?.split('?')[0] ?? 'unknown';
+    const environment = process.env.NODE_ENV || 'development';
+    const journey = this.classifyJourney(route);
 
     const record = (statusCode: number) => {
-      const labels = { method, route, status_code: String(statusCode) };
+      const labels = {
+        method,
+        route,
+        status_code: String(statusCode),
+        environment,
+        journey,
+      };
       const seconds = Number(process.hrtime.bigint() - start) / 1e9;
       this.requestsTotal.inc(labels);
       this.requestDuration.observe(labels, seconds);
@@ -51,5 +59,14 @@ export class MetricsInterceptor implements NestInterceptor {
         error: (err) => record(err?.status ?? 500),
       }),
     );
+  }
+
+  private classifyJourney(route: string): string {
+    const normalized = route.toLowerCase();
+    if (/signup|register|auth/.test(normalized)) return 'signup';
+    if (/investment|invest/.test(normalized)) return 'investment';
+    if (/payout|withdraw|distribution|escrow/.test(normalized)) return 'payout';
+    if (/document|upload|kyc/.test(normalized)) return 'document_upload';
+    return 'other';
   }
 }
