@@ -20,6 +20,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash } from 'crypto';
 import { buildDocumentMemo } from '../stellar/anchor-memo';
 import { isValidIpfsCid } from './ipfs-cid';
+import { extname } from 'path';
 // openpgp@4 is CommonJS-compatible; openpgp@5+ is ESM-only and would break here.
 import * as openpgp from 'openpgp';
 // file-type@17+ is ESM-only and would break here; v16 is the last CJS release.
@@ -33,7 +34,28 @@ import {
 import { DocumentClassificationService } from './document-classification.service';
 import { DealSummaryService } from '../ai/deal-summary.service';
 
-const ALLOWED_MIME_TYPES = ['application/pdf', 'image/png', 'image/jpeg'];
+const ALLOWED_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+]);
+const BLOCKED_EXTENSIONS = new Set([
+  '.exe', '.bat', '.cmd', '.sh', '.ps1', '.psm1', '.vbs', '.vbe',
+  '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.php', '.asp',
+  '.aspx', '.jsp', '.py', '.rb', '.pl', '.lua', '.dll', '.so',
+  '.dylib', '.elf', '.svg', '.xml', '.html', '.htm', '.xhtml',
+  '.zip', '.tar', '.gz', '.7z', '.rar',
+]);
+const MAX_FILENAME_LENGTH = 255;
+
+function sanitizeFilename(raw: string): string {
+  return raw
+    .replace(/\.\.[/\\]/g, '')
+    .replace(/\0/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_FILENAME_LENGTH);
+}
 
 interface UploadChunkSession {
   fileId: string;
@@ -48,6 +70,7 @@ export class DocumentsService {
   private readonly logger = new Logger(DocumentsService.name);
   private storageServicePromise: Promise<StorageService> | null = null;
   private readonly scannedFiles = new WeakSet<object>();
+  private readonly validatedFiles = new WeakSet<object>();
   private readonly uploadChunkSessions = new Map<string, UploadChunkSession>();
   private readonly uploadChunkSessionTtlMs = 60 * 60 * 1000;
 
@@ -112,10 +135,7 @@ export class DocumentsService {
             actorRole: 'user',
             route: 'POST /api/v1/documents',
             statusCode: 422,
-            requestDetails: {
-              filename: file.originalname,
-              virusName: result.virusName ?? 'Unknown',
-            },
+            requestDetails: { reason: 'malware_detected' },
           })
           .catch(() => null);
         throw new UnprocessableEntityException(
@@ -127,7 +147,7 @@ export class DocumentsService {
       if (error instanceof UnprocessableEntityException) throw error;
 
       this.logger.error(
-        `ClamAV scan unavailable for ${file.originalname}; rejecting upload (fail-closed): ${
+        `ClamAV scan unavailable; rejecting upload (fail-closed): ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -141,6 +161,56 @@ export class DocumentsService {
           'This service fails closed rather than accepting unscanned files.',
       });
     }
+  }
+
+  async validateUploadedFile(
+    file: Express.Multer.File,
+    userId: string,
+  ): Promise<void> {
+    if (this.validatedFiles.has(file)) return;
+
+    file.originalname = sanitizeFilename(file.originalname ?? '');
+    const extension = extname(file.originalname).toLowerCase();
+    const segments = file.originalname.split('.');
+    const embeddedExtension =
+      segments.length >= 3
+        ? `.${segments[segments.length - 2].toLowerCase()}`
+        : '';
+    const dangerousExtension =
+      BLOCKED_EXTENSIONS.has(extension) ||
+      BLOCKED_EXTENSIONS.has(embeddedExtension);
+    const detected = file.buffer
+      ? await fileTypeFromBuffer(file.buffer)
+      : undefined;
+    const valid =
+      !dangerousExtension &&
+      ALLOWED_MIME_TYPES.has(file.mimetype) &&
+      detected !== undefined &&
+      detected.mime === file.mimetype;
+    const statusCode = valid ? 200 : 400;
+
+    await this.auditService.logEvent({
+      actorId: userId,
+      actorRole: 'user',
+      action: 'documents.upload.content_validation',
+      route: 'POST /api/v1/documents',
+      statusCode,
+      requestDetails: {
+        declaredMimeType: file.mimetype,
+        detectedMimeType: detected?.mime ?? null,
+        extension: extension || null,
+        sizeBytes: file.size ?? file.buffer?.length ?? 0,
+        accepted: valid,
+      },
+    });
+
+    if (!valid) {
+      throw new BadRequestException(
+        'File content does not match a supported document type (PDF, PNG, JPEG).',
+      );
+    }
+
+    this.validatedFiles.add(file);
   }
 
   /**
@@ -371,11 +441,8 @@ export class DocumentsService {
     signatureAsc?: string;
     watermark?: WatermarkOptions;
   }) {
+    await this.validateUploadedFile(file, userId);
     await this.scanBeforeUpload(file, userId);
-
-    // 0. Verify the file's actual signature (magic number) matches the
-    //    declared MIME type. Extension/header checks alone can be spoofed.
-    await this.verifyFileSignature(file.buffer, file.mimetype);
 
     // 0a. Apply optional PDF watermark overlay (deal id, date, requester).
     //     When watermarking is requested the watermarked buffer is used for
@@ -479,27 +546,6 @@ export class DocumentsService {
     metadata?: Record<string, unknown>;
   }) {
     return this.settlementService.onDocumentApproved(document as any);
-  }
-
-  /** Inspects the file buffer's magic number and rejects it if the actual
-   *  signature doesn't match the declared MIME type. */
-  private async verifyFileSignature(
-    buffer: Buffer,
-    declaredMimeType: string,
-  ): Promise<void> {
-    const detected = await fileTypeFromBuffer(buffer);
-
-    if (!detected || !ALLOWED_MIME_TYPES.includes(detected.mime)) {
-      throw new BadRequestException(
-        'File signature does not match a supported document type (PDF, PNG, JPEG).',
-      );
-    }
-
-    if (detected.mime !== declaredMimeType) {
-      throw new BadRequestException(
-        'File signature does not match the declared file type.',
-      );
-    }
   }
 
   private async compressFile(

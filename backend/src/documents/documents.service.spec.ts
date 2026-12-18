@@ -7,7 +7,9 @@ import { DocumentsService } from './documents.service';
 describe('DocumentsService malware scanning', () => {
   const file = {
     originalname: 'document.pdf',
-    buffer: Buffer.from('document'),
+    mimetype: 'application/pdf',
+    size: 9,
+    buffer: Buffer.from('%PDF-1.7\n'),
   } as Express.Multer.File;
 
    function createService(
@@ -171,5 +173,75 @@ describe('DocumentsService malware scanning', () => {
 
     expect(service.isScanningEnabled()).toBe(false);
     expect(clamScanService.scan).not.toHaveBeenCalled();
+  });
+
+  it('uses the detected bytes rather than a spoofed filename extension', async () => {
+    const { service, auditService } = createService(
+      Promise.resolve({ isClean: true }),
+    );
+    const upload = {
+      originalname: 'statement.jpg',
+      mimetype: 'application/pdf',
+      size: 9,
+      buffer: Buffer.from('%PDF-1.7\n'),
+    } as Express.Multer.File;
+
+    await expect(
+      service.validateUploadedFile(upload, 'user-1'),
+    ).resolves.toBeUndefined();
+    expect(auditService.logEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'documents.upload.content_validation',
+        statusCode: 200,
+        requestDetails: expect.objectContaining({
+          declaredMimeType: 'application/pdf',
+          detectedMimeType: 'application/pdf',
+          extension: '.jpg',
+          accepted: true,
+        }),
+      }),
+    );
+  });
+
+  it('rejects malformed or MIME-mismatched file content and audits only safe metadata', async () => {
+    const { service, auditService } = createService(
+      Promise.resolve({ isClean: true }),
+    );
+    const upload = {
+      originalname: 'private-report.pdf',
+      mimetype: 'image/png',
+      size: 4,
+      buffer: Buffer.from('nope'),
+    } as Express.Multer.File;
+
+    await expect(
+      service.validateUploadedFile(upload, 'user-1'),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const auditEntry = auditService.logEvent.mock.calls[0][0];
+    expect(auditEntry.requestDetails).toEqual(
+      expect.objectContaining({
+        declaredMimeType: 'image/png',
+        detectedMimeType: null,
+        extension: '.pdf',
+        sizeBytes: 4,
+        accepted: false,
+      }),
+    );
+    expect(JSON.stringify(auditEntry)).not.toContain('private-report.pdf');
+  });
+
+  it('rejects executable extensions even when the bytes look like a PDF', async () => {
+    const { service } = createService(Promise.resolve({ isClean: true }));
+    const upload = {
+      originalname: 'statement.pdf.exe',
+      mimetype: 'application/pdf',
+      size: 9,
+      buffer: Buffer.from('%PDF-1.7\n'),
+    } as Express.Multer.File;
+
+    await expect(
+      service.validateUploadedFile(upload, 'user-1'),
+    ).rejects.toMatchObject({ status: 400 });
   });
 });

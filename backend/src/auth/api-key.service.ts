@@ -14,8 +14,22 @@ export interface GeneratedApiKeyResponse {
   rawKey: string;
   prefix: string;
   scopes: ApiKeyScope[];
+  resourceIds: string[];
   createdAt: Date;
   expiresAt: Date | null;
+}
+
+export interface MaskedApiKey {
+  id: string;
+  label: string;
+  prefix: string;
+  maskedKey: string;
+  scopes: ApiKeyScope[];
+  resourceIds: string[];
+  createdAt: Date;
+  expiresAt: Date | null;
+  lastUsedAt: Date | null;
+  revokedAt: Date | null;
 }
 
 @Injectable()
@@ -33,39 +47,20 @@ export class ApiKeyService {
     ownerId: string,
     label: string,
     scopes: ApiKeyScope[],
+    resourceIds: string[] = [],
     expiresInDays?: number,
   ): Promise<GeneratedApiKeyResponse> {
-    const randomBytes = crypto.randomBytes(32).toString('base64url');
-    const rawKey = `agfi_live_${randomBytes}`;
-    const prefix = rawKey.substring(0, 14);
-    const hashedKey = this.hashKey(rawKey);
-
     const expiresAt = expiresInDays
-      ? new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000)
+      ? new Date(Date.now() + expiresInDays * 86_400_000)
       : null;
-
-    const apiKey = this.apiKeyRepository.create({
-      hashedKey,
-      prefix,
-      label,
+    return this.createKeyWithRepository(
+      this.apiKeyRepository,
       ownerId,
+      label,
       scopes,
+      resourceIds,
       expiresAt,
-      lastUsedAt: null,
-      revokedAt: null,
-    });
-
-    const saved = await this.apiKeyRepository.save(apiKey);
-
-    return {
-      id: saved.id,
-      label: saved.label,
-      rawKey,
-      prefix: saved.prefix,
-      scopes: saved.scopes,
-      createdAt: saved.createdAt,
-      expiresAt: saved.expiresAt,
-    };
+    );
   }
 
   async validateKey(rawKey: string): Promise<ApiKey> {
@@ -96,10 +91,52 @@ export class ApiKeyService {
     return apiKey;
   }
 
-  async listKeys(ownerId: string): Promise<Omit<ApiKey, 'hashedKey'>[]> {
-    return await this.apiKeyRepository.find({
+  async listKeys(ownerId: string): Promise<MaskedApiKey[]> {
+    const keys = await this.apiKeyRepository.find({
       where: { ownerId },
       order: { createdAt: 'DESC' },
+    });
+    return keys.map((key) => ({
+      id: key.id,
+      label: key.label,
+      prefix: key.prefix,
+      maskedKey: `${key.prefix}****`,
+      scopes: key.scopes,
+      resourceIds: key.resourceIds ?? [],
+      createdAt: key.createdAt,
+      expiresAt: key.expiresAt,
+      lastUsedAt: key.lastUsedAt,
+      revokedAt: key.revokedAt,
+    }));
+  }
+
+  async rotateKey(
+    ownerId: string,
+    keyId: string,
+  ): Promise<GeneratedApiKeyResponse> {
+    return this.apiKeyRepository.manager.transaction(async (manager) => {
+      const repository = manager.getRepository(ApiKey);
+      const current = await repository.findOne({
+        where: { id: keyId, ownerId, revokedAt: IsNull() },
+      });
+      if (!current) {
+        throw new NotFoundException(`Active API key with ID ${keyId} not found`);
+      }
+
+      if (current.expiresAt && current.expiresAt <= new Date()) {
+        throw new UnauthorizedException('API key has expired');
+      }
+      const rotated = await this.createKeyWithRepository(
+        repository,
+        ownerId,
+        current.label,
+        current.scopes,
+        current.resourceIds ?? [],
+        current.expiresAt,
+      );
+      current.revokedAt = new Date();
+      await repository.save(current);
+      return rotated;
     });
   }
 
@@ -114,5 +151,38 @@ export class ApiKeyService {
 
     apiKey.revokedAt = new Date();
     await this.apiKeyRepository.save(apiKey);
+  }
+
+  private async createKeyWithRepository(
+    repository: Repository<ApiKey>,
+    ownerId: string,
+    label: string,
+    scopes: ApiKeyScope[],
+    resourceIds: string[],
+    expiresAt: Date | null,
+  ): Promise<GeneratedApiKeyResponse> {
+    const rawKey = `agfi_live_${crypto.randomBytes(32).toString('base64url')}`;
+    const apiKey = repository.create({
+      hashedKey: this.hashKey(rawKey),
+      prefix: rawKey.substring(0, 14),
+      label,
+      ownerId,
+      scopes,
+      resourceIds,
+      expiresAt,
+      lastUsedAt: null,
+      revokedAt: null,
+    });
+    const saved = await repository.save(apiKey);
+    return {
+      id: saved.id,
+      label: saved.label,
+      rawKey,
+      prefix: saved.prefix,
+      scopes: saved.scopes,
+      resourceIds: saved.resourceIds ?? [],
+      createdAt: saved.createdAt,
+      expiresAt: saved.expiresAt,
+    };
   }
 }

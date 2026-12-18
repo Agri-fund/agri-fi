@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { PasswordResetService } from './password-reset.service';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 
@@ -10,6 +11,10 @@ const mockAuthService = {
   linkWallet: jest.fn(),
   submitKyc: jest.fn(),
   logout: jest.fn(),
+};
+const mockPasswordResetService = {
+  requestReset: jest.fn(),
+  completeReset: jest.fn(),
 };
 
 describe('AuthController', () => {
@@ -21,6 +26,7 @@ describe('AuthController', () => {
       controllers: [AuthController],
       providers: [
         { provide: AuthService, useValue: mockAuthService },
+        { provide: PasswordResetService, useValue: mockPasswordResetService },
         { provide: APP_GUARD, useClass: ThrottlerGuard },
       ],
     }).compile();

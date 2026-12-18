@@ -13,7 +13,6 @@ import {
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { createHash } from 'crypto';
-import { extname } from 'path';
 import {
   ApiTags,
   ApiOperation,
@@ -37,82 +36,6 @@ import { User } from '../auth/entities/user.entity';
 
 interface AuthRequest extends Request {
   user: User;
-}
-
-/**
- * Allowed MIME types for uploaded trade documents.
- * Maps each permitted MIME type to its expected file extension(s).
- */
-const ALLOWED_MIME_TYPES: ReadonlySet<string> = new Set([
-  'application/pdf',
-  'image/png',
-  'image/jpeg',
-]);
-
-/**
- * File extensions that are explicitly blocked regardless of MIME type.
- * Prevents script injection and executable uploads masquerading as documents.
- * Covers common script, executable, and web-exploit extensions.
- */
-const BLOCKED_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.exe',
-  '.bat',
-  '.cmd',
-  '.sh',
-  '.ps1',
-  '.psm1',
-  '.vbs',
-  '.vbe',
-  '.js',
-  '.jsx',
-  '.ts',
-  '.tsx',
-  '.mjs',
-  '.cjs',
-  '.php',
-  '.asp',
-  '.aspx',
-  '.jsp',
-  '.py',
-  '.rb',
-  '.pl',
-  '.lua',
-  '.dll',
-  '.so',
-  '.dylib',
-  '.elf',
-  '.svg',
-  '.xml',
-  '.html',
-  '.htm',
-  '.xhtml',
-  '.zip',
-  '.tar',
-  '.gz',
-  '.7z',
-  '.rar',
-]);
-
-/**
- * Maximum allowed filename length. Long filenames can be used to exhaust
- * path buffers or obscure the real extension.
- */
-const MAX_FILENAME_LENGTH = 255;
-
-/**
- * Sanitizes an uploaded filename:
- * - Strips directory traversal sequences (../, ..\)
- * - Removes null bytes
- * - Collapses whitespace
- * - Truncates to MAX_FILENAME_LENGTH
- */
-function sanitizeFilename(raw: string): string {
-  return raw
-    .replace(/\.\.[/\\]/g, '') // strip directory traversal
-    .replace(/\0/g, '') // strip null bytes
-    .replace(/\s+/g, ' ') // collapse whitespace
-    .trim()
-    .slice(0, MAX_FILENAME_LENGTH);
 }
 
 @ApiTags('documents')
@@ -203,43 +126,7 @@ export class DocumentsController {
   ) {
     if (!file) throw new BadRequestException('File is required');
 
-    // ── 2. MIME-type allow-list ──────────────────────────────────────────────
-    if (!ALLOWED_MIME_TYPES.has(file.mimetype)) {
-      throw new BadRequestException(
-        'Unsupported file type. Only PDF, PNG, JPEG allowed',
-      );
-    }
-
-    // ── 3. Filename sanitization & dangerous-extension block ─────────────────
-    // Sanitize first so the extension check operates on the cleaned name.
-    const originalName: string = file.originalname ?? '';
-    const sanitized = sanitizeFilename(originalName);
-
-    const ext = extname(sanitized).toLowerCase();
-    if (BLOCKED_EXTENSIONS.has(ext)) {
-      throw new BadRequestException(
-        `Files with extension "${ext}" are not permitted for security reasons.`,
-      );
-    }
-
-    // Double-extension check: "invoice.pdf.exe" → ext is ".exe" (already
-    // caught above), but "invoice.exe.pdf" is trickier — reject any filename
-    // whose second-to-last segment matches a blocked extension.
-    const parts = sanitized.split('.');
-    if (parts.length >= 3) {
-      const penultimateExt = '.' + parts[parts.length - 2].toLowerCase();
-      if (BLOCKED_EXTENSIONS.has(penultimateExt)) {
-        throw new BadRequestException(
-          `Filename contains a potentially dangerous embedded extension ("${penultimateExt}") and was rejected.`,
-        );
-      }
-    }
-
-    // Attach the sanitized filename back onto the multer file object so
-    // downstream services (StorageService, IPFS) use the clean name.
-    file.originalname = sanitized;
-
-    // ── 4. Malware scan ──────────────────────────────────────────────────────
+    await this.documentsService.validateUploadedFile(file, req.user.id);
     // Scan before consulting the cache so every upload request is inspected.
     await this.documentsService.scanBeforeUpload(file, req.user.id);
 
