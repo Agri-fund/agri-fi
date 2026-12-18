@@ -1,14 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import {
-  BadRequestException,
-  ConflictException,
-  ForbiddenException,
-  NotFoundException,
-} from '@nestjs/common';
+import { NotFoundException } from '@nestjs/common';
 import { AccreditationService } from './accreditation.service';
 import { User } from '../auth/entities/user.entity';
-import type { AccreditationTier, AccreditationStatus } from '../auth/entities/user.entity';
+import { NotificationsService } from '../notifications/notifications.service';
+import { ConfigService } from '@nestjs/config';
+import { PinoLogger } from 'nestjs-pino';
 
 function makeUser(overrides: Partial<User> = {}): User {
   const user = new User();
@@ -28,6 +25,7 @@ function makeUser(overrides: Partial<User> = {}): User {
 
 describe('AccreditationService', () => {
   let service: AccreditationService;
+  let mockNotificationsService: { sendEmail: jest.Mock };
   let mockRepo: jest.Mocked<{
     findOne: jest.Mock;
     save: jest.Mock;
@@ -48,11 +46,25 @@ describe('AccreditationService', () => {
       find: jest.fn().mockResolvedValue([]),
       createQueryBuilder: jest.fn(() => qb),
     };
+    mockNotificationsService = {
+      sendEmail: jest.fn().mockResolvedValue(undefined),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AccreditationService,
         { provide: getRepositoryToken(User), useValue: mockRepo },
+        { provide: NotificationsService, useValue: mockNotificationsService },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn().mockReturnValue('https://app.example.com'),
+          },
+        },
+        {
+          provide: PinoLogger,
+          useValue: { setContext: jest.fn(), error: jest.fn() },
+        },
       ],
     }).compile();
 
@@ -114,7 +126,8 @@ describe('AccreditationService', () => {
       mockRepo.findOne.mockResolvedValue(makeUser());
 
       const result = await service.submitSelfCertification('user-uuid-123', {
-        declaration: 'I certify that my net worth exceeds the required threshold.',
+        declaration:
+          'I certify that my net worth exceeds the required threshold.',
         targetTier: 'accredited',
       });
 
@@ -126,8 +139,9 @@ describe('AccreditationService', () => {
       // Expiry should be ~2 years in the future
       const twoYearsFromNow = new Date();
       twoYearsFromNow.setFullYear(twoYearsFromNow.getFullYear() + 2);
-      const diff =
-        Math.abs(result.accreditationExpiresAt!.getTime() - twoYearsFromNow.getTime());
+      const diff = Math.abs(
+        result.accreditationExpiresAt!.getTime() - twoYearsFromNow.getTime(),
+      );
       expect(diff).toBeLessThan(5_000); // within 5 seconds
     });
 
@@ -135,7 +149,8 @@ describe('AccreditationService', () => {
       mockRepo.findOne.mockResolvedValue(makeUser());
 
       const result = await service.submitSelfCertification('user-uuid-123', {
-        declaration: 'I certify institutional investor status as per regulations.',
+        declaration:
+          'I certify institutional investor status as per regulations.',
         targetTier: 'institutional',
       });
 
@@ -150,7 +165,8 @@ describe('AccreditationService', () => {
 
       const docUrl = 'https://storage.example.com/doc.pdf';
       const result = await service.submitSelfCertification('user-uuid-123', {
-        declaration: 'I certify that my net worth exceeds the required threshold.',
+        declaration:
+          'I certify that my net worth exceeds the required threshold.',
         targetTier: 'accredited',
         documentUrl: docUrl,
       });
@@ -171,7 +187,9 @@ describe('AccreditationService', () => {
     });
 
     it('throws BadRequestException when no application is pending', async () => {
-      mockRepo.findOne.mockResolvedValue(makeUser({ accreditationStatus: 'none' }));
+      mockRepo.findOne.mockResolvedValue(
+        makeUser({ accreditationStatus: 'none' }),
+      );
 
       await expect(
         service.reviewApplication('user-uuid-123', { approved: true }),
@@ -205,8 +223,19 @@ describe('AccreditationService', () => {
       });
 
       expect(result.accreditationStatus).toBe('rejected');
-      expect(result.accreditationRejectionReason).toBe('Documentation insufficient.');
+      expect(result.accreditationRejectionReason).toBe(
+        'Documentation insufficient.',
+      );
       expect(result.accreditationTier).toBe('retail'); // unchanged
+      expect(mockNotificationsService.sendEmail).toHaveBeenCalledWith(
+        'investor@test.com',
+        'Your accreditation application was not approved',
+        expect.stringContaining('Reason: Documentation insufficient.'),
+        expect.stringContaining('Documentation insufficient.'),
+      );
+      expect(mockNotificationsService.sendEmail.mock.calls[0][2]).toContain(
+        'https://app.example.com/accreditation/apply',
+      );
     });
   });
 
@@ -257,6 +286,43 @@ describe('AccreditationService', () => {
       expect(count).toBe(1);
       expect(expiredUser.accreditationStatus).toBe('expired');
       expect(expiredUser.accreditationTier).toBe('retail');
+      expect(mockNotificationsService.sendEmail).toHaveBeenCalledWith(
+        'investor@test.com',
+        'Your Agri-Fi accreditation has expired',
+        expect.stringContaining('downgraded to the retail tier'),
+        expect.stringContaining('re-apply'),
+      );
+    });
+
+    it('sends a 30-day reminder to accreditations expiring on the reminder day', async () => {
+      const expiry = new Date();
+      expiry.setUTCDate(expiry.getUTCDate() + 30);
+      expiry.setUTCHours(12, 0, 0, 0);
+      const user = makeUser({
+        accreditationStatus: 'approved',
+        accreditationExpiresAt: expiry,
+      });
+      const qb = {
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        getMany: jest.fn().mockResolvedValue([user]),
+      };
+      mockRepo.createQueryBuilder.mockReturnValue(qb);
+
+      const notifiedCount = await service.notifyAccreditationsExpiring();
+
+      expect(notifiedCount).toBe(1);
+      expect(qb.andWhere).toHaveBeenNthCalledWith(
+        1,
+        'u.accreditation_expires_at >= :start',
+        { start: expect.any(Date) },
+      );
+      expect(mockNotificationsService.sendEmail).toHaveBeenCalledWith(
+        'investor@test.com',
+        'Your Agri-Fi accreditation expires in 30 days',
+        expect.stringContaining('in 30 days'),
+        expect.stringContaining('in 30 days'),
+      );
     });
   });
 });

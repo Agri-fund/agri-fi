@@ -24,9 +24,15 @@ export class AccreditationCronService {
     this.logger.info({ newYear }, 'Resetting annual investment totals');
     try {
       await this.annualCapService.resetAnnualTotals(newYear);
-      this.logger.info({ newYear }, 'Annual investment totals reset successfully');
+      this.logger.info(
+        { newYear },
+        'Annual investment totals reset successfully',
+      );
     } catch (err) {
-      this.logger.error({ err, newYear }, 'Failed to reset annual investment totals');
+      this.logger.error(
+        { err, newYear },
+        'Failed to reset annual investment totals',
+      );
     }
   }
 
@@ -49,6 +55,26 @@ export class AccreditationCronService {
       }
     } catch (err) {
       this.logger.error({ err }, 'Accreditation expiry check failed');
+    }
+  }
+
+  /**
+   * Runs daily to warn users whose accreditation expires in 30 days.
+   */
+  @Cron('0 0 * * *')
+  async notifyAccreditationsExpiring(): Promise<void> {
+    this.logger.info('Running accreditation expiry reminder check');
+    try {
+      const notifiedCount =
+        await this.accreditationService.notifyAccreditationsExpiring();
+      if (notifiedCount > 0) {
+        this.logger.info(
+          { notifiedCount },
+          'Sent accreditation expiry reminders',
+        );
+      }
+    } catch (err) {
+      this.logger.error({ err }, 'Accreditation expiry reminder check failed');
     }
   }
 }

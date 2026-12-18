@@ -5,10 +5,16 @@ import {
   ConflictException,
   ForbiddenException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { PinoLogger } from 'nestjs-pino';
 import { User } from '../auth/entities/user.entity';
-import type { AccreditationTier, AccreditationStatus } from '../auth/entities/user.entity';
+import type {
+  AccreditationTier,
+  AccreditationStatus,
+} from '../auth/entities/user.entity';
+import { NotificationsService } from '../notifications/notifications.service';
 
 export interface SelfCertificationDto {
   /** The investor's signed declaration text. */
@@ -26,13 +32,19 @@ export interface AccreditationReviewDto {
 
 /** Two-year TTL for accreditation approvals. */
 const ACCREDITATION_TTL_YEARS = 2;
+const ACCREDITATION_EXPIRY_REMINDER_DAYS = 30;
 
 @Injectable()
 export class AccreditationService {
   constructor(
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
-  ) {}
+    private readonly notificationsService: NotificationsService,
+    private readonly configService: ConfigService,
+    private readonly logger: PinoLogger,
+  ) {
+    this.logger.setContext(AccreditationService.name);
+  }
 
   /**
    * Submit a self-certification accreditation application.
@@ -148,7 +160,11 @@ export class AccreditationService {
       });
     }
 
-    return this.userRepo.save(user);
+    const savedUser = await this.userRepo.save(user);
+    if (!dto.approved) {
+      await this.sendRejectionEmail(savedUser);
+    }
+    return savedUser;
   }
 
   /**
@@ -168,6 +184,38 @@ export class AccreditationService {
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user) throw new NotFoundException('User not found.');
     return user;
+  }
+
+  /**
+   * Sends a reminder to approved users whose accreditation expires in 30 days.
+   * Called once daily by the accreditation cron job.
+   */
+  async notifyAccreditationsExpiring(): Promise<number> {
+    const reminderDay = new Date();
+    reminderDay.setUTCHours(0, 0, 0, 0);
+    reminderDay.setUTCDate(
+      reminderDay.getUTCDate() + ACCREDITATION_EXPIRY_REMINDER_DAYS,
+    );
+    const reminderDayEnd = new Date(reminderDay);
+    reminderDayEnd.setUTCDate(reminderDayEnd.getUTCDate() + 1);
+
+    const users = await this.userRepo
+      .createQueryBuilder('u')
+      .where('u.accreditation_status = :status', { status: 'approved' })
+      .andWhere('u.accreditation_expires_at >= :start', { start: reminderDay })
+      .andWhere('u.accreditation_expires_at < :end', { end: reminderDayEnd })
+      .getMany();
+
+    let notifiedCount = 0;
+    for (const user of users) {
+      if (
+        user.accreditationExpiresAt &&
+        (await this.sendExpiryReminderEmail(user))
+      ) {
+        notifiedCount++;
+      }
+    }
+    return notifiedCount;
   }
 
   /**
@@ -191,6 +239,111 @@ export class AccreditationService {
     }
 
     await this.userRepo.save(expiredUsers);
+    for (const user of expiredUsers) {
+      await this.sendExpiryEmail(user);
+    }
     return expiredUsers.length;
   }
+
+  private async sendRejectionEmail(user: User): Promise<void> {
+    const reason =
+      user.accreditationRejectionReason ?? 'No specific reason was provided.';
+    const reapplyUrl = this.buildReapplyUrl();
+    const subject = 'Your accreditation application was not approved';
+    const text =
+      `Hello,\n\n` +
+      `Your Agri-Fi accreditation application was not approved.\n\n` +
+      `Reason: ${reason}\n\n` +
+      `You may re-apply with corrected documentation here:\n${reapplyUrl}\n\n` +
+      `The Agri-Fi Compliance Team`;
+    const html =
+      `<p>Hello,</p>` +
+      `<p>Your Agri-Fi accreditation application was not approved.</p>` +
+      `<p><strong>Reason:</strong> ${escapeHtml(reason)}</p>` +
+      `<p>You may <a href="${escapeHtml(reapplyUrl)}">re-apply with corrected documentation</a>.</p>` +
+      `<p>The Agri-Fi Compliance Team</p>`;
+
+    await this.trySendEmail(user, subject, text, html, 'rejection');
+  }
+
+  private async sendExpiryReminderEmail(user: User): Promise<boolean> {
+    const expiresAt = user.accreditationExpiresAt;
+    if (!expiresAt) return false;
+    const formattedExpiry = expiresAt.toISOString().slice(0, 10);
+    const reapplyUrl = this.buildReapplyUrl();
+    const subject = 'Your Agri-Fi accreditation expires in 30 days';
+    const text =
+      `Hello,\n\n` +
+      `Your Agri-Fi accreditation expires on ${formattedExpiry}, in 30 days. ` +
+      `Please re-apply with updated documentation before it expires:\n${reapplyUrl}\n\n` +
+      `The Agri-Fi Compliance Team`;
+    const html =
+      `<p>Hello,</p>` +
+      `<p>Your Agri-Fi accreditation expires on <strong>${formattedExpiry}</strong>, in 30 days.</p>` +
+      `<p>Please <a href="${escapeHtml(reapplyUrl)}">re-apply with updated documentation</a> before it expires.</p>` +
+      `<p>The Agri-Fi Compliance Team</p>`;
+
+    return this.trySendEmail(user, subject, text, html, 'expiry reminder');
+  }
+
+  private async sendExpiryEmail(user: User): Promise<void> {
+    const reapplyUrl = this.buildReapplyUrl();
+    const subject = 'Your Agri-Fi accreditation has expired';
+    const text =
+      `Hello,\n\n` +
+      `Your Agri-Fi accreditation has expired and your account has been downgraded to the retail tier. ` +
+      `You may re-apply with updated documentation here:\n${reapplyUrl}\n\n` +
+      `The Agri-Fi Compliance Team`;
+    const html =
+      `<p>Hello,</p>` +
+      `<p>Your Agri-Fi accreditation has expired and your account has been downgraded to the retail tier.</p>` +
+      `<p>You may <a href="${escapeHtml(reapplyUrl)}">re-apply with updated documentation</a>.</p>` +
+      `<p>The Agri-Fi Compliance Team</p>`;
+
+    await this.trySendEmail(user, subject, text, html, 'expiry');
+  }
+
+  private buildReapplyUrl(): string {
+    const baseUrl = this.configService
+      .get<string>('FRONTEND_URL', 'https://app.agri-fi.com')
+      .replace(/\/+$/, '');
+    return `${baseUrl}/accreditation/apply`;
+  }
+
+  private async trySendEmail(
+    user: User,
+    subject: string,
+    text: string,
+    html: string,
+    notification: string,
+  ): Promise<boolean> {
+    try {
+      await this.notificationsService.sendEmail(
+        user.email,
+        subject,
+        text,
+        html,
+      );
+      return true;
+    } catch (error) {
+      this.logger.error(
+        {
+          userId: user.id,
+          notification,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        `Failed to send accreditation ${notification} email`,
+      );
+      return false;
+    }
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
