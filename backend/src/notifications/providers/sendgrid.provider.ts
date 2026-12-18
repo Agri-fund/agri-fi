@@ -28,6 +28,7 @@ export class SendGridProvider {
     text?: string;
     html?: string;
     from?: string;
+    idempotencyKey?: string;
   }): Promise<void> {
     if (!this.apiKey) {
       this.logger.warn(
@@ -45,12 +46,22 @@ export class SendGridProvider {
     }
 
     try {
-      const msg = {
+      const msg: Record<string, unknown> = {
         to: options.to,
         from: fromEmail,
         subject: options.subject,
         text: options.text,
         html: options.html,
+        ...(options.idempotencyKey
+          ? {
+              headers: {
+                'X-Idempotency-Key': options.idempotencyKey,
+              },
+              customArgs: {
+                idempotency_key: options.idempotencyKey,
+              },
+            }
+          : {}),
         mailSettings: {
           sandboxMode: {
             enable: this.sandboxMode,
@@ -58,7 +69,7 @@ export class SendGridProvider {
         },
       };
 
-      await sgMail.send(msg);
+      await sgMail.send(msg as any);
       this.logger.log(`Email sent successfully to ${options.to}`);
     } catch (error) {
       this.logger.error(

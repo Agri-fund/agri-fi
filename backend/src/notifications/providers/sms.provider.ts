@@ -2,6 +2,7 @@ export interface SmsProvider {
   sendSMS(options: {
     phone: string;
     message: string;
+    idempotencyKey?: string;
     metadata?: Record<string, unknown>;
   }): Promise<void>;
 }

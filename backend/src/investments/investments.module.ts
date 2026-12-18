@@ -25,6 +25,9 @@ import { MarketplaceSettlementController } from './marketplace-settlement.contro
 import { TaxReportService } from './tax-report.service';
 import { TaxStatementConsumer } from './tax-statement.consumer';
 import { ReceiptService } from './receipt.service';
+import { InvoiceSequence } from './entities/invoice-sequence.entity';
+import { Invoice } from './entities/invoice.entity';
+import { InvoiceSequenceService } from './invoice-sequence.service';
 import { AccreditationModule } from '../accreditation/accreditation.module';
 import { StressTestingModule } from '../stress-testing/stress-testing.module';
 import { LiquidityRiskService } from './liquidity-risk.service';
@@ -53,6 +56,8 @@ import { KycModule } from '../kyc/kyc.module';
       PortfolioVaRLimit,
       OracleFeed,
       OracleObservation,
+      InvoiceSequence,
+      Invoice,
     ]),
     StellarModule,
     QueueModule,
@@ -81,6 +86,7 @@ import { KycModule } from '../kyc/kyc.module';
     MarketplaceSettlementService,
     TaxReportService,
     ReceiptService,
+    InvoiceSequenceService,
     InvoiceService,
     SecondaryOrderMatchingService,
     AutoInvestService,
@@ -99,6 +105,7 @@ import { KycModule } from '../kyc/kyc.module';
     AutoInvestService,
     LiquidityRiskService,
     PortfolioVaRService,
+    InvoiceSequenceService,
   ],
 })
 export class InvestmentsModule {}

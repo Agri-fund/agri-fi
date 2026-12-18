@@ -12,6 +12,7 @@ import { TradeDeal } from '../trade-deals/entities/trade-deal.entity';
 import { Investment, InvestmentStatus } from '../investments/entities/investment.entity';
 import { User } from '../auth/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { NotificationDeduplicationService } from '../notifications/notification-deduplication.service';
 import {
   EmailTemplateService,
   RenderedEmail,
@@ -27,8 +28,10 @@ import {
 } from './queue.service';
 import {
   DEFAULT_QUEUE_MAX_RETRIES,
+  computeQueueRetrySchedule,
   getExponentialBackoffDelayMs,
   getDeliveryAttempt,
+  resolveQueueRetryConfig,
 } from './retry-policy';
 import { DEFAULT_RETRY_POLICY } from '../common/retry-policy';
 import { ESCROW_RELEASE_NOTIFY } from './queue.constants';
@@ -214,10 +217,10 @@ export class QueueProcessor implements OnApplicationShutdown {
   }
 
   /**
-   * Nack a message that failed processing. Requeues while under
-   * MAX_DELIVERY_ATTEMPTS so the broker's retry/backoff can kick in; once
-   * exhausted, nacks without requeue so RabbitMQ dead-letters it to the
-   * queue's configured DLX (see queue.dlq.constants.ts).
+   * Nack a message that failed processing. Computes bounded-jitter exponential
+   * retry metadata (#1495), records retry/DLQ metrics, and logs retry metadata.
+   * Requeues while under maxAttempts; once exhausted, nacks without requeue so
+   * RabbitMQ dead-letters it to the queue's configured DLX (see queue.dlq.constants.ts).
    */
   private nackWithRetryLimit(
     channel: any,
@@ -226,22 +229,36 @@ export class QueueProcessor implements OnApplicationShutdown {
     context: Record<string, unknown>,
   ): void {
     const attempt = getDeliveryAttempt(msg);
-    const exhausted = attempt >= DEFAULT_QUEUE_MAX_RETRIES;
+    const retryConfig = resolveQueueRetryConfig(this.config);
+    const retry = computeQueueRetrySchedule(attempt, retryConfig);
     (msg as any).__queueFailed = true;
 
     this.logger.warn(
       {
         ...context,
         event: pattern,
-        attempt,
-        maxRetries: DEFAULT_QUEUE_MAX_RETRIES,
+        attempt: retry.attempt,
+        maxRetries: retry.maxAttempts,
+        remainingAttempts: retry.remainingAttempts,
+        retryDelayMs: retry.delayMs,
+        retryJitterMs: retry.jitterMs,
+        retryCappedDelayMs: retry.cappedDelayMs,
+        retryMaxDelayMs: retry.maxDelayMs,
+        retryJitterRatio: retry.jitterRatio,
+        transitionToDlq: retry.transitionToDlq,
       },
-      exhausted
-        ? `${pattern} exhausted ${DEFAULT_QUEUE_MAX_RETRIES} attempts — routing to DLQ`
-        : `${pattern} attempt ${attempt}/${DEFAULT_QUEUE_MAX_RETRIES} failed — requeueing`,
+      retry.exhausted
+        ? `${pattern} exhausted ${retry.maxAttempts} attempts — routing to DLQ`
+        : `${pattern} attempt ${retry.attempt}/${retry.maxAttempts} failed — requeueing (next bounded-jitter delay ${retry.delayMs}ms)`,
     );
 
-    channel.nack(msg, false, !exhausted);
+    if (retry.exhausted) {
+      this.analytics?.record(pattern, 'dead_lettered');
+    } else {
+      this.analytics?.record(pattern, 'retried', undefined, retry.delayMs);
+    }
+
+    channel.nack(msg, false, !retry.exhausted);
   }
 
   // ── Event handlers ──────────────────────────────────────────────────────────
@@ -648,10 +665,21 @@ export class QueueProcessor implements OnApplicationShutdown {
 
     this.setCorrelationId(data);
 
-    // Derive a stable idempotency key: prefer an explicit messageId on the
-    // payload; fall back to userId+type for notification events.
-    const businessId =
-      data.messageId ?? `${data.userId ?? 'unknown'}-${data.type ?? 'unknown'}`;
+    // Derive a stable, retry-invariant deduplication key (#1496) so duplicate
+    // queue deliveries, retries, and replays cannot trigger duplicate emails.
+    const stableEntityId =
+      data.messageId ??
+      data.dealId ??
+      data.investmentId ??
+      data.submissionId ??
+      data.userId ??
+      'unknown';
+    const businessId = NotificationDeduplicationService.buildDeduplicationKey({
+      channel: 'email',
+      recipient: data.email ?? data.userId ?? 'unknown',
+      eventType: data.type ?? 'unknown',
+      entityId: String(stableEntityId),
+    });
     const idemKey = IdempotencyService.buildKey(
       'email.notification',
       businessId,
@@ -667,7 +695,7 @@ export class QueueProcessor implements OnApplicationShutdown {
     }
 
     this.logger.info(
-      { type: data.type },
+      { type: data.type, deduplicationKey: businessId },
       `Processing email.notification of type ${data.type}`,
     );
 
@@ -687,6 +715,13 @@ export class QueueProcessor implements OnApplicationShutdown {
       }
 
       if (emailAddress) {
+        const emailDedupKey =
+          NotificationDeduplicationService.buildDeduplicationKey({
+            channel: 'email',
+            recipient: emailAddress,
+            eventType: data.type ?? 'unknown',
+            entityId: String(stableEntityId),
+          });
         const templateName = EMAIL_TYPE_TO_TEMPLATE[data.type];
         if (templateName) {
           const rendered = this.renderLocalized(templateName, data, user);
@@ -695,6 +730,11 @@ export class QueueProcessor implements OnApplicationShutdown {
             rendered.subject,
             rendered.text,
             rendered.html,
+            {
+              deduplicationKey: emailDedupKey,
+              eventType: data.type,
+              entityId: String(stableEntityId),
+            },
           );
         } else {
           const { subject, text, html } = this.buildLegacyNotification(data);
@@ -704,6 +744,11 @@ export class QueueProcessor implements OnApplicationShutdown {
               subject,
               text,
               html,
+              {
+                deduplicationKey: emailDedupKey,
+                eventType: data.type,
+                entityId: String(stableEntityId),
+              },
             );
           }
         }

@@ -9,8 +9,10 @@ import { NotificationsController } from './notifications.controller';
 import { NotificationPreferencesController } from './notification-preferences.controller';
 import { NotificationPreferencesService } from './notification-preferences.service';
 import { NotificationEntity } from './entities/notification.entity';
+import { NotificationDeliveryAudit } from './entities/notification-delivery-audit.entity';
 import { NotificationPreference } from './entities/notification-preference.entity';
 import { PushSubscriptionEntity } from './entities/push-subscription.entity';
+import { NotificationDeduplicationService } from './notification-deduplication.service';
 import { PushNotificationService } from './push-notification.service';
 import { WsJwtGuard } from './ws-jwt.guard';
 import { OptionalWsJwtGuard } from './optional-ws-jwt.guard';
@@ -28,6 +30,7 @@ import { WatchlistNotificationService } from './watchlist-notification.service';
     AuthModule,
     TypeOrmModule.forFeature([
       NotificationEntity,
+      NotificationDeliveryAudit,
       NotificationPreference,
       PushSubscriptionEntity,
     ]),
@@ -35,6 +38,7 @@ import { WatchlistNotificationService } from './watchlist-notification.service';
   controllers: [NotificationsController, NotificationPreferencesController],
   providers: [
     NotificationsService,
+    NotificationDeduplicationService,
     EmailTemplateService,
     NotificationsGateway,
     NotificationPreferencesService,
@@ -65,6 +69,7 @@ import { WatchlistNotificationService } from './watchlist-notification.service';
   ],
   exports: [
     NotificationsService,
+    NotificationDeduplicationService,
     NotificationsGateway,
     EmailTemplateService,
     NotificationPreferencesService,

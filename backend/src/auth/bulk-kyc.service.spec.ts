@@ -392,7 +392,107 @@ describe('AuthService – bulkApproveOrRejectKyc (#800)', () => {
       expect(result.failures).toHaveLength(1);
       expect(result.failures[0]).toMatchObject({
         userId: 'u-2',
+        itemId: 'u-2',
+        errorCode: 'INTERNAL_ERROR',
         reason: 'DB timeout',
+      });
+      expect(result.status).toBe('partial_success');
+      expect(result.counts).toEqual({
+        total: 2,
+        accepted: 1,
+        rejected: 1,
+        duplicate: 0,
+      });
+    });
+
+    it('reports duplicate counts for repeated userIds and idempotent retries (#1494)', async () => {
+      userRepo.findOne
+        .mockResolvedValueOnce(mockUser({ id: 'u-1', kycStatus: 'pending' }))
+        .mockResolvedValueOnce(mockUser({ id: 'u-2', kycStatus: 'verified' }));
+      kycRepo.findOne
+        .mockResolvedValueOnce(mockSubmission({ userId: 'u-1' }))
+        .mockResolvedValueOnce(null); // u-2 already verified on previous run
+
+      const result = await service.bulkApproveOrRejectKyc({
+        userIds: ['u-1', 'u-1', 'u-2'],
+        action: 'approve',
+        adminId: 'admin-1',
+      });
+
+      expect(result.status).toBe('completed');
+      expect(result.counts).toEqual({
+        total: 3,
+        accepted: 1,
+        rejected: 0,
+        duplicate: 2,
+      });
+      expect(result.duplicates.map((d) => d.itemId)).toEqual(['u-1', 'u-2']);
+      expect(result.failures).toHaveLength(0);
+    });
+
+    it('reports complete failure status with stable itemId and errorCode (#1494)', async () => {
+      userRepo.findOne.mockResolvedValue(null);
+
+      const result = await service.bulkApproveOrRejectKyc({
+        userIds: ['missing-1', 'missing-2'],
+        action: 'approve',
+        adminId: 'admin-1',
+      });
+
+      expect(result.status).toBe('failed');
+      expect(result.counts).toEqual({
+        total: 2,
+        accepted: 0,
+        rejected: 2,
+        duplicate: 0,
+      });
+      expect(result.failures).toEqual([
+        {
+          userId: 'missing-1',
+          itemId: 'missing-1',
+          errorCode: 'NOT_FOUND',
+          reason: 'User not found.',
+        },
+        {
+          userId: 'missing-2',
+          itemId: 'missing-2',
+          errorCode: 'NOT_FOUND',
+          reason: 'User not found.',
+        },
+      ]);
+    });
+
+    it('paginates large bulk KYC payloads while preserving exact counts (#1494)', async () => {
+      const userIds = Array.from({ length: 15 }, (_, i) => `user-${i + 1}`);
+      userRepo.findOne.mockImplementation(async ({ where: { id } }) =>
+        mockUser({ id, email: `${id}@example.com` }),
+      );
+      kycRepo.findOne.mockImplementation(async ({ where: { userId } }) =>
+        mockSubmission({ id: `sub-${userId}`, userId }),
+      );
+
+      const result = await service.bulkApproveOrRejectKyc({
+        userIds,
+        action: 'approve',
+        adminId: 'admin-1',
+        page: 2,
+        pageSize: 5,
+        chunkSize: 4,
+      });
+
+      expect(result.counts).toEqual({
+        total: 15,
+        accepted: 15,
+        rejected: 0,
+        duplicate: 0,
+      });
+      expect(result.processed).toHaveLength(5);
+      expect(result.pagination).toEqual({
+        page: 2,
+        pageSize: 5,
+        totalItems: 15,
+        totalPages: 3,
+        hasMore: true,
       });
     });
   });
