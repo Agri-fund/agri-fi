@@ -20,6 +20,7 @@ export enum Sep24TxStatus {
   PENDING_USER = 'pending_user',
   PENDING_USER_TRANSFER_START = 'pending_user_transfer_start',
   PENDING_TRUST = 'pending_trust',
+  PARTIALLY_SETTLED = 'partially_settled',
   COMPLETED = 'completed',
   ERROR = 'error',
   REFUNDED = 'refunded',

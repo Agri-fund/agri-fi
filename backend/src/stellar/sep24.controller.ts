@@ -6,6 +6,7 @@ import {
   Query,
   Req,
   UseGuards,
+  Optional,
   HttpCode,
   HttpStatus,
   VERSION_NEUTRAL,
@@ -20,8 +21,12 @@ import {
 import { AuthGuard } from '@nestjs/passport';
 import { Request } from 'express';
 import { Sep24Service, Sep24CallbackPayload } from './sep24.service';
+import { WithdrawalReconciliationService } from './withdrawal-reconciliation.service';
+import { WithdrawalSettlementItemStatus } from './entities/withdrawal-settlement-item.entity';
 import { User } from '../auth/entities/user.entity';
 import { WebhookSignatureGuard } from '../auth/webhook-signature.guard';
+import { RolesGuard } from '../auth/guards/roles.guard';
+import { Roles } from '../auth/decorators/roles.decorator';
 import { Sep24TxKind } from './entities/sep24-transaction.entity';
 
 /**
@@ -33,7 +38,11 @@ import { Sep24TxKind } from './entities/sep24-transaction.entity';
 @ApiTags('sep24')
 @Controller({ path: 'sep24', version: VERSION_NEUTRAL })
 export class Sep24Controller {
-  constructor(private readonly sep24Service: Sep24Service) {}
+  constructor(
+    private readonly sep24Service: Sep24Service,
+    @Optional()
+    private readonly withdrawalReconciliation?: WithdrawalReconciliationService,
+  ) {}
 
   @Get('info')
   @ApiOperation({ summary: 'SEP-24 transfer server info' })
@@ -171,5 +180,57 @@ export class Sep24Controller {
   async handleCallback(@Body() payload: Sep24CallbackPayload) {
     await this.sep24Service.handleStatusCallback(payload);
     return { received: true };
+  }
+
+  /**
+   * Administrative view of partial, pending-retry, and failed withdrawal
+   * settlement items (#1493).
+   */
+  @Get('admin/reconciliation/withdrawals')
+  @UseGuards(AuthGuard('jwt'), RolesGuard)
+  @Roles('admin')
+  @ApiBearerAuth('jwt')
+  @ApiOperation({
+    summary: 'List partial, pending-retry, and failed withdrawal settlements',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Administrative withdrawal reconciliation view',
+  })
+  async getAdminWithdrawalReconciliation(
+    @Query('batchId') batchId?: string,
+    @Query('status') status?: WithdrawalSettlementItemStatus,
+  ) {
+    return this.withdrawalReconciliation?.getAdminReconciliationView({
+      batchId,
+      status,
+    });
+  }
+
+  /**
+   * Reconciles a withdrawal batch against provider reported totals (#1493).
+   */
+  @Post('admin/reconciliation/withdrawals/reconcile')
+  @UseGuards(AuthGuard('jwt'), RolesGuard)
+  @Roles('admin')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth('jwt')
+  @ApiOperation({
+    summary: 'Reconcile withdrawal settlement totals against provider totals',
+  })
+  @ApiResponse({ status: 200, description: 'Batch reconciliation report' })
+  async reconcileWithdrawals(
+    @Body()
+    body: {
+      batchId?: string;
+      transactionIds?: string[];
+      providerReportedTotalUnits: string | number;
+    },
+  ) {
+    return this.withdrawalReconciliation?.reconcileBatch({
+      batchId: body.batchId,
+      transactionIds: body.transactionIds,
+      providerReportedTotalUnits: body.providerReportedTotalUnits,
+    });
   }
 }

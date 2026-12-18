@@ -30,6 +30,8 @@ import { validateLotSize } from './lot-size.utils';
 import { encodeFeeData, generateInvestmentMemo } from './fee-transaction.utils';
 import { EmailSequenceService } from '../email-sequence/email-sequence.service';
 import { InvestmentEventStore } from './investment-event-store.service';
+import { InvestmentBalanceSnapshotService } from './investment-balance-snapshot.service';
+import { InvestmentSnapshotEntryType } from './entities/investment-balance-snapshot.entity';
 import { OfacSanctionsCheckService } from '../auth/utils/ofac-sanctions-check';
 import { AnnualCapService } from '../accreditation/annual-cap.service';
 import { ReferralService } from '../auth/referral.service';
@@ -82,6 +84,8 @@ export class InvestmentsService {
     @Optional() private readonly referralService?: ReferralService,
     @Optional() private readonly notificationsGateway?: NotificationsGateway,
     @Optional() private readonly watchlistService?: WatchlistService,
+    @Optional()
+    private readonly balanceSnapshotService?: InvestmentBalanceSnapshotService,
   ) {}
 
   private coolingOffHours(): number {
@@ -407,6 +411,22 @@ export class InvestmentsService {
         stellarTxId,
       });
 
+      // #1492 — Append immutable investment balance snapshot transactionally
+      await this.balanceSnapshotService?.recordTransactionSnapshot(
+        {
+          investmentId,
+          investorId,
+          tradeDealId: tradeDeal.id,
+          entryType: InvestmentSnapshotEntryType.POSTING,
+          transactionRef: `investment.confirm:${investmentId}:${stellarTxId}`,
+          stellarTxId,
+          deltaAmountUsd: investment.amountUsd,
+          deltaTokens: investment.tokenAmount,
+          reason: 'Investment confirmed on-chain',
+        },
+        manager,
+      );
+
       const confirmedInvestments = await manager.find(Investment, {
         where: {
           tradeDealId: tradeDeal.id,
@@ -539,6 +559,54 @@ export class InvestmentsService {
       investmentId,
       'InvestmentCancelledByUser',
       { reason },
+      actorId,
+    );
+  }
+
+  /**
+   * Refunds a confirmed investment transactionally and appends an immutable
+   * compensating REVERSAL balance snapshot without mutating historical entries (#1492).
+   */
+  async refundInvestment(
+    investmentId: string,
+    reversalRef: string,
+    reason: string,
+    actorId?: string,
+  ): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const investment = await manager.findOne(Investment, {
+        where: { id: investmentId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!investment) {
+        throw new NotFoundException('Investment not found.');
+      }
+
+      await manager.update(Investment, investmentId, {
+        status: InvestmentStatus.REFUNDED,
+      });
+
+      if (this.balanceSnapshotService) {
+        const history =
+          await this.balanceSnapshotService.getSnapshotHistory(investmentId);
+        const postingSnapshot = history.find(
+          (s) => s.entryType === InvestmentSnapshotEntryType.POSTING,
+        );
+        if (postingSnapshot) {
+          await this.balanceSnapshotService.recordReversalSnapshot(
+            postingSnapshot.id,
+            reversalRef,
+            reason,
+            manager,
+          );
+        }
+      }
+    });
+
+    await this.eventStore?.append(
+      investmentId,
+      'InvestmentRefunded',
+      { reversalRef, reason },
       actorId,
     );
   }

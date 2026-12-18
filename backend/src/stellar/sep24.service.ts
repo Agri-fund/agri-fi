@@ -1,5 +1,6 @@
 import {
   Injectable,
+  Optional,
   BadRequestException,
   NotFoundException,
   ForbiddenException,
@@ -15,6 +16,7 @@ import {
   Sep24TxStatus,
 } from './entities/sep24-transaction.entity';
 import { User } from '../auth/entities/user.entity';
+import { WithdrawalReconciliationService } from './withdrawal-reconciliation.service';
 
 export interface Sep24InfoResponse {
   deposit: Record<string, Sep24AssetInfo>;
@@ -73,6 +75,14 @@ export interface Sep24CallbackPayload {
   amount_out?: string;
   external_transaction_id?: string;
   stellar_transaction_id?: string;
+  /** Optional payout batch ID for split/partial provider settlement tracking (#1493). */
+  batch_id?: string;
+  /** Distinct provider settlement chunk ID when settling partially (#1493). */
+  provider_settlement_id?: string;
+  /** Units settled in this specific provider response chunk (#1493). */
+  settled_units?: string;
+  /** Optional ISO-8601 retry deadline for remaining unsettled units (#1493). */
+  retry_deadline?: string;
 }
 
 const TERMINAL_STATUSES = new Set<Sep24TxStatus>([
@@ -97,6 +107,8 @@ export class Sep24Service {
     private readonly userRepo: Repository<User>,
     private readonly config: ConfigService,
     private readonly logger: PinoLogger,
+    @Optional()
+    private readonly withdrawalReconciliation?: WithdrawalReconciliationService,
   ) {
     this.logger.setContext(Sep24Service.name);
     this.usdcIssuer = this.config.get<string>(
@@ -247,9 +259,39 @@ export class Sep24Service {
       return;
     }
 
-    // #984: For withdrawals, verify destination account ownership before completing
-    if (tx.kind === Sep24TxKind.WITHDRAW && status === Sep24TxStatus.COMPLETED) {
+    // #984: For withdrawals, verify destination account ownership before completing or partially settling
+    if (
+      tx.kind === Sep24TxKind.WITHDRAW &&
+      (status === Sep24TxStatus.COMPLETED ||
+        status === Sep24TxStatus.PARTIALLY_SETTLED)
+    ) {
       await this.verifyDestinationOwnership(tx);
+    }
+
+    // #1493: Delegate partial/split withdrawal settlements to WithdrawalReconciliationService
+    if (
+      tx.kind === Sep24TxKind.WITHDRAW &&
+      this.withdrawalReconciliation &&
+      (status === Sep24TxStatus.PARTIALLY_SETTLED ||
+        payload.settled_units !== undefined)
+    ) {
+      await this.withdrawalReconciliation.recordProviderSettlementResponse({
+        transactionId: tx.id,
+        batchId: payload.batch_id ?? null,
+        providerSettlementId:
+          payload.provider_settlement_id ??
+          payload.external_transaction_id ??
+          `${tx.id}:${Date.now()}`,
+        settledUnits: payload.settled_units ?? payload.amount_out ?? '0',
+        retryDeadline: payload.retry_deadline
+          ? new Date(payload.retry_deadline)
+          : undefined,
+        failureReason:
+          status === Sep24TxStatus.ERROR ? (payload.message ?? 'Provider error') : null,
+        terminalFailure: status === Sep24TxStatus.ERROR,
+        providerPayload: payload as unknown as Record<string, unknown>,
+      });
+      return;
     }
 
     tx.status = status;
