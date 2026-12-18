@@ -13,6 +13,8 @@ export default defineConfig({
   testDir: './tests',
   /* Needs the mock backend — run via playwright.invest.config.ts */
   testIgnore: ['**/investment-flow.spec.ts'],
+  /* Virtualization browser measurements (10,000-row datasets) */
+  testMatch: ['**/*.spec.ts', '**/virtualization-measurements.spec.ts'],
   /* Run tests in files in parallel */
   fullyParallel: true,
   /* Fail the build on CI if you accidentally left test.only in the source code. */
@@ -171,4 +173,66 @@ export default defineConfig({
 
   /* Global timeout for all tests */
   timeout: 30 * 1000,
+
+  /* Dedicated project for high-volume virtualization measurements */
+  projects: [
+    {
+      name: 'chromium',
+      use: { ...devices['Desktop Chrome'] },
+    },
+
+    {
+      name: 'firefox',
+      use: { ...devices['Desktop Firefox'] },
+    },
+
+    {
+      name: 'webkit',
+      use: { ...devices['Desktop Safari'] },
+    },
+
+    /* Test against mobile viewports. */
+    {
+      name: 'Mobile Chrome',
+      use: { ...devices['Pixel 5'] },
+    },
+    {
+      name: 'Mobile Safari',
+      use: { ...devices['iPhone 12'] },
+    },
+
+    /**
+     * iOS Safari 15 simulation project
+     *
+     * Uses the iPhone 12 device profile (Mobile Safari user-agent + 390×844 viewport)
+     * to simulate the rendering environment on iOS 14/15. WASM is disabled at the
+     * test level via page.addInitScript() in pdf-viewer.spec.ts, matching the actual
+     * behaviour of iOS Safari 15 and below with react-pdf's WASM worker.
+     */
+    {
+      name: 'iOS Safari 15 (WASM disabled)',
+      use: {
+        ...devices['iPhone 12'],
+        // Override the user-agent to reflect iOS 15 / Safari 15 more precisely.
+        // The UA string matches a real iPhone running iOS 15.6.
+        userAgent:
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 15_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1',
+      },
+    },
+
+    /**
+     * Virtualization measurement project: runs the 10,000-row deal and
+     * investment table specs with a larger timeout and a fixed viewport so
+     * scroll/filter restoration and performance assertions are deterministic.
+     */
+    {
+      name: 'virtualization',
+      testMatch: ['**/virtualization-measurements.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: { width: 1440, height: 900 },
+      },
+      timeout: 120 * 1000,
+    },
+  ],
 });

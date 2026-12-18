@@ -72,6 +72,65 @@ export interface RuleExecutionResult {
   violations: Array<{ ruleCode: string; severity: string; message: string }>;
   executionTimeMs: number;
   auditHash: string;
+  policyId: string;
+  policyVersion: string;
+  policyDocumentRef: string;
+  inputs: Record<string, any>;
+  outcome: RuleAction;
+}
+
+export interface PolicySnapshotRule {
+  ruleId: string;
+  ruleCode: string;
+  name: string;
+  description: string;
+  version: number;
+  jurisdiction: string;
+  category: string;
+  severity: RuleSeverity;
+  action: RuleAction;
+  conditions: RuleCondition[];
+  logicalOperator: 'AND' | 'OR';
+  effectiveFrom?: Date | string | null;
+  effectiveTo?: Date | string | null;
+}
+
+export interface PolicySnapshot {
+  policyId: string;
+  policyVersion: string;
+  jurisdiction: string;
+  capturedAt: string;
+  rules: PolicySnapshotRule[];
+  contentHash: string;
+}
+
+export interface PolicyDecisionRecord {
+  decisionId: string;
+  policyId: string;
+  policyVersion: string;
+  policyDocumentRef: string;
+  entityType: string;
+  entityId: string;
+  jurisdiction: string;
+  inputs: Record<string, any>;
+  outcome: RuleAction;
+  isCompliant: boolean;
+  matchedRules: RuleMatchedDetail[];
+  evaluatedRulesCount: number;
+  auditHash: string;
+  recordedAt: string;
+}
+
+export interface ReplayResult {
+  decisionId: string;
+  policyId: string;
+  policyVersion: string;
+  replayedOutcome: RuleAction;
+  recordedOutcome: RuleAction;
+  deterministic: boolean;
+  matchedRules: RuleMatchedDetail[];
+  evaluatedRulesCount: number;
+  replayHash: string;
 }
 
 export interface RuleTestExecutionReport {
@@ -132,12 +191,264 @@ export interface RuleAlert {
 export class RegulatoryRuleEngineService {
   private readonly logger = new Logger(RegulatoryRuleEngineService.name);
 
+  /**
+   * Immutable, versioned policy snapshots keyed by `${policyId}@${policyVersion}`.
+   * Snapshots preserve the exact rule definitions used at decision time so that
+   * historical decisions remain interpretable after policy updates.
+   */
+  private readonly policySnapshots = new Map<string, PolicySnapshot>();
+
+  /**
+   * Recorded automated decisions keyed by decisionId, linking each decision to
+   * the exact policy version, inputs, and outcome for deterministic replay.
+   */
+  private readonly decisionRecords = new Map<string, PolicyDecisionRecord>();
+
   constructor(
     @InjectRepository(RegulatoryRule)
     private readonly ruleRepo: Repository<RegulatoryRule>,
     @InjectRepository(RegulatoryRuleExecution)
     private readonly executionRepo: Repository<RegulatoryRuleExecution>,
   ) {}
+
+  /**
+   * Derives a stable policy identifier for a jurisdiction.
+   */
+  public getPolicyId(jurisdiction: string): string {
+    return `POLICY-${(jurisdiction || 'GLOBAL').trim().toUpperCase()}`;
+  }
+
+  /**
+   * Builds a deterministic content hash for a set of rules so that identical
+   * policy definitions always yield the same version identifier.
+   */
+  private computePolicyContentHash(rules: PolicySnapshotRule[]): string {
+    const canonical = rules
+      .map((r) => ({
+        ruleCode: r.ruleCode,
+        version: r.version,
+        jurisdiction: r.jurisdiction,
+        category: r.category,
+        severity: r.severity,
+        action: r.action,
+        logicalOperator: r.logicalOperator,
+        conditions: r.conditions,
+      }))
+      .sort((a, b) =>
+        `${a.ruleCode}@${a.version}`.localeCompare(`${b.ruleCode}@${b.version}`),
+      );
+
+    return crypto
+      .createHash('sha256')
+      .update(JSON.stringify(canonical))
+      .digest('hex');
+  }
+
+  /**
+   * Captures (or reuses) an immutable policy snapshot for the given rules.
+   * Policy updates create a new snapshot and never mutate prior snapshots.
+   */
+  public capturePolicySnapshot(
+    jurisdiction: string,
+    rules: RegulatoryRule[],
+  ): PolicySnapshot {
+    const policyId = this.getPolicyId(jurisdiction);
+    const snapshotRules: PolicySnapshotRule[] = rules
+      .map((r) => ({
+        ruleId: r.id,
+        ruleCode: r.ruleCode,
+        name: r.name,
+        description: r.description || '',
+        version: r.version,
+        jurisdiction: r.jurisdiction,
+        category: r.category,
+        severity: r.severity,
+        action: r.action,
+        conditions: JSON.parse(JSON.stringify(r.conditions || [])),
+        logicalOperator: r.logicalOperator,
+        effectiveFrom: r.effectiveFrom || null,
+        effectiveTo: r.effectiveTo || null,
+      }))
+      .sort((a, b) =>
+        `${a.ruleCode}@${a.version}`.localeCompare(`${b.ruleCode}@${b.version}`),
+      );
+
+    const contentHash = this.computePolicyContentHash(snapshotRules);
+    const policyVersion = `v${contentHash.slice(0, 12)}`;
+    const key = `${policyId}@${policyVersion}`;
+
+    const existing = this.policySnapshots.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const snapshot: PolicySnapshot = {
+      policyId,
+      policyVersion,
+      jurisdiction: (jurisdiction || 'GLOBAL').trim().toUpperCase(),
+      capturedAt: new Date().toISOString(),
+      rules: snapshotRules,
+      contentHash,
+    };
+
+    this.policySnapshots.set(key, snapshot);
+    return snapshot;
+  }
+
+  public getPolicySnapshot(
+    policyId: string,
+    policyVersion: string,
+  ): PolicySnapshot | undefined {
+    return this.policySnapshots.get(`${policyId}@${policyVersion}`);
+  }
+
+  public getPolicyDocumentRef(policyId: string, policyVersion: string): string {
+    return `/compliance/policies/${encodeURIComponent(policyId)}/versions/${encodeURIComponent(policyVersion)}`;
+  }
+
+  public getDecisionRecord(decisionId: string): PolicyDecisionRecord | undefined {
+    return this.decisionRecords.get(decisionId);
+  }
+
+  public listDecisionRecords(filter?: {
+    policyId?: string;
+    policyVersion?: string;
+    entityType?: string;
+    entityId?: string;
+  }): PolicyDecisionRecord[] {
+    const records = Array.from(this.decisionRecords.values());
+    return records.filter((r) => {
+      if (filter?.policyId && r.policyId !== filter.policyId) return false;
+      if (filter?.policyVersion && r.policyVersion !== filter.policyVersion)
+        return false;
+      if (filter?.entityType && r.entityType !== filter.entityType)
+        return false;
+      if (filter?.entityId && r.entityId !== filter.entityId) return false;
+      return true;
+    });
+  }
+
+  /**
+   * Administrative view helper: links a decision to its policy document and
+   * the immutable snapshot used to interpret it.
+   */
+  public getDecisionPolicyLink(decisionId: string): {
+    decisionId: string;
+    policyId: string;
+    policyVersion: string;
+    policyDocumentRef: string;
+    snapshot?: PolicySnapshot;
+  } {
+    const record = this.decisionRecords.get(decisionId);
+    if (!record) {
+      throw new NotFoundException(`Decision record ${decisionId} not found`);
+    }
+    return {
+      decisionId: record.decisionId,
+      policyId: record.policyId,
+      policyVersion: record.policyVersion,
+      policyDocumentRef: record.policyDocumentRef,
+      snapshot: this.getPolicySnapshot(record.policyId, record.policyVersion),
+    };
+  }
+
+  /**
+   * Deterministically evaluates a snapshot's rules against recorded inputs.
+   */
+  private evaluateSnapshot(
+    snapshot: PolicySnapshot,
+    facts: Record<string, any>,
+  ): {
+    outcome: RuleAction;
+    matchedRules: RuleMatchedDetail[];
+    evaluatedRulesCount: number;
+  } {
+    const decisionPriority: Record<RuleAction, number> = {
+      REJECT: 5,
+      REQUIRE_ENHANCED_DUE_DILIGENCE: 4,
+      FLAG_REVIEW: 3,
+      CAP_TRANSACTION: 2,
+      ALLOW: 1,
+    };
+
+    const matchedRules: RuleMatchedDetail[] = [];
+    let outcome: RuleAction = 'ALLOW';
+
+    for (const rule of snapshot.rules) {
+      const isMatch = this.evaluateConditionSet(
+        rule.conditions,
+        rule.logicalOperator,
+        facts,
+      );
+      if (isMatch) {
+        matchedRules.push({
+          ruleId: rule.ruleId,
+          ruleCode: rule.ruleCode,
+          ruleName: rule.name,
+          version: rule.version,
+          jurisdiction: rule.jurisdiction,
+          category: rule.category,
+          severity: rule.severity,
+          action: rule.action,
+          matchedConditions: rule.conditions.map(
+            (c) => `${c.field} ${c.operator} ${JSON.stringify(c.value)}`,
+          ),
+        });
+        if (decisionPriority[rule.action] > decisionPriority[outcome]) {
+          outcome = rule.action;
+        }
+      }
+    }
+
+    return {
+      outcome,
+      matchedRules,
+      evaluatedRulesCount: snapshot.rules.length,
+    };
+  }
+
+  /**
+   * Deterministic replay: re-evaluates a recorded decision against the exact
+   * policy version that was applied, using the recorded inputs.
+   */
+  public replayDecision(decisionId: string): ReplayResult {
+    const record = this.decisionRecords.get(decisionId);
+    if (!record) {
+      throw new NotFoundException(`Decision record ${decisionId} not found`);
+    }
+
+    const snapshot = this.getPolicySnapshot(
+      record.policyId,
+      record.policyVersion,
+    );
+    if (!snapshot) {
+      throw new NotFoundException(
+        `Policy snapshot ${record.policyId}@${record.policyVersion} not found for replay`,
+      );
+    }
+
+    const { outcome, matchedRules, evaluatedRulesCount } =
+      this.evaluateSnapshot(snapshot, record.inputs);
+
+    const replayHash = crypto
+      .createHash('sha256')
+      .update(
+        `${record.policyId}:${record.policyVersion}:${outcome}:${matchedRules.length}:${JSON.stringify(record.inputs)}`,
+      )
+      .digest('hex');
+
+    return {
+      decisionId: record.decisionId,
+      policyId: record.policyId,
+      policyVersion: record.policyVersion,
+      replayedOutcome: outcome,
+      recordedOutcome: record.outcome,
+      deterministic: outcome === record.outcome,
+      matchedRules,
+      evaluatedRulesCount,
+      replayHash,
+    };
+  }
 
   /**
    * 1. Rule Editor: Create new compliance rule
@@ -460,6 +771,14 @@ export class RegulatoryRuleEngineService {
     });
     const rules = await qb.getMany();
 
+    // Capture the exact policy version applied for this decision. Snapshots are
+    // immutable so later policy updates cannot alter historical interpretation.
+    const snapshot = this.capturePolicySnapshot(targetJurisdiction, rules);
+    const policyDocumentRef = this.getPolicyDocumentRef(
+      snapshot.policyId,
+      snapshot.policyVersion,
+    );
+
     const matchedRules: RuleMatchedDetail[] = [];
     const violations: Array<{
       ruleCode: string;
@@ -478,7 +797,7 @@ export class RegulatoryRuleEngineService {
       ALLOW: 1,
     };
 
-    for (const rule of rules) {
+    for (const rule of snapshot.rules) {
       const isMatch = this.evaluateConditionSet(
         rule.conditions,
         rule.logicalOperator,
@@ -486,7 +805,7 @@ export class RegulatoryRuleEngineService {
       );
       if (isMatch) {
         matchedRules.push({
-          ruleId: rule.id,
+          ruleId: rule.ruleId,
           ruleCode: rule.ruleCode,
           ruleName: rule.name,
           version: rule.version,
@@ -516,21 +835,24 @@ export class RegulatoryRuleEngineService {
     const executionTimeMs = Date.now() - startTime;
     const isCompliant = overallDecision === 'ALLOW';
 
+    // Deterministic audit hash: excludes wall-clock time so replays can be
+    // verified against the recorded inputs and policy version.
+    const inputsSnapshot = JSON.parse(JSON.stringify(facts || {}));
     const auditHash = crypto
       .createHash('sha256')
       .update(
-        `${context.entityType}:${context.entityId}:${targetJurisdiction}:${overallDecision}:${matchedRules.length}:${Date.now()}`,
+        `${snapshot.policyId}:${snapshot.policyVersion}:${context.entityType}:${context.entityId}:${targetJurisdiction}:${overallDecision}:${matchedRules.length}:${JSON.stringify(inputsSnapshot)}`,
       )
       .digest('hex');
 
-    // Persist execution log asynchronously
+    // Persist execution log
     const execution = this.executionRepo.create({
       entityType: context.entityType,
       entityId: context.entityId,
       jurisdiction: targetJurisdiction,
       decision: overallDecision,
       isCompliant,
-      evaluatedRulesCount: rules.length,
+      evaluatedRulesCount: snapshot.rules.length,
       matchedRules: matchedRules.map((m) => ({
         ruleCode: m.ruleCode,
         version: m.version,
@@ -543,15 +865,39 @@ export class RegulatoryRuleEngineService {
     });
     await this.executionRepo.save(execution);
 
+    // Record the policy-versioned decision for audit and deterministic replay.
+    const decisionRecord: PolicyDecisionRecord = {
+      decisionId: execution.id,
+      policyId: snapshot.policyId,
+      policyVersion: snapshot.policyVersion,
+      policyDocumentRef,
+      entityType: context.entityType,
+      entityId: context.entityId,
+      jurisdiction: targetJurisdiction,
+      inputs: inputsSnapshot,
+      outcome: overallDecision,
+      isCompliant,
+      matchedRules,
+      evaluatedRulesCount: snapshot.rules.length,
+      auditHash,
+      recordedAt: new Date().toISOString(),
+    };
+    this.decisionRecords.set(decisionRecord.decisionId, decisionRecord);
+
     return {
       executionId: execution.id,
       decision: overallDecision,
       isCompliant,
-      evaluatedRulesCount: rules.length,
+      evaluatedRulesCount: snapshot.rules.length,
       matchedRules,
       violations,
       executionTimeMs,
       auditHash,
+      policyId: snapshot.policyId,
+      policyVersion: snapshot.policyVersion,
+      policyDocumentRef,
+      inputs: inputsSnapshot,
+      outcome: overallDecision,
     };
   }
 

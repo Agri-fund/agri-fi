@@ -12,6 +12,7 @@ import {
   auditRetentionUntil,
   classifyAuditLog,
 } from './audit-retention-policy';
+import { maskSensitiveValue } from './audit-export-masking';
 
 @Injectable()
 export class AuditInterceptor implements NestInterceptor {
@@ -45,8 +46,8 @@ export class AuditInterceptor implements NestInterceptor {
       null;
 
     const requestDetails = {
-      params: req.params ?? {},
-      query: req.query ?? {},
+      params: this.sanitizeBody(req.params ?? {}),
+      query: this.sanitizeBody(req.query ?? {}),
       body: this.sanitizeBody(req.body),
       ip: req.ip || req.socket?.remoteAddress,
       userAgent: req.get ? req.get('user-agent') : req.headers?.['user-agent'],
@@ -96,19 +97,16 @@ export class AuditInterceptor implements NestInterceptor {
   }
 
   private sanitizeBody(body: any): any {
-    if (!body || typeof body !== 'object') return body;
-    const clone = { ...body };
-    const sensitiveKeys = [
-      'password',
-      'secret',
-      'token',
-      'privateKey',
-      'authorization',
-    ];
-    for (const key of Object.keys(clone)) {
-      if (sensitiveKeys.some((k) => key.toLowerCase().includes(k))) {
-        clone[key] = '[REDACTED]';
-      }
+    if (body === null || body === undefined) return body;
+    if (Array.isArray(body)) {
+      return body.map((item) => this.sanitizeBody(item));
+    }
+    if (typeof body !== 'object') {
+      return maskSensitiveValue(body);
+    }
+    const clone: Record<string, any> = {};
+    for (const key of Object.keys(body)) {
+      clone[key] = this.sanitizeBody(body[key]);
     }
     return clone;
   }
