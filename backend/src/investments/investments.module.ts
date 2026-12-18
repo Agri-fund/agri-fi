@@ -41,6 +41,7 @@ import { OracleFeed } from '../oracles/entities/oracle-feed.entity';
 import { OracleObservation } from '../oracles/entities/oracle-observation.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { KycModule } from '../kyc/kyc.module';
+import { ConcentrationRiskService } from './concentration-risk.service';
 
 @Module({
   imports: [
@@ -97,6 +98,7 @@ import { KycModule } from '../kyc/kyc.module';
     RiskScoringService,
     LiquidityRiskService,
     PortfolioVaRService,
+    ConcentrationRiskService,
   ],
   exports: [
     InvestmentsService,

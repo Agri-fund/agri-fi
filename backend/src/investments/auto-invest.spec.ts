@@ -11,6 +11,7 @@ import { CreateAutoInvestPlanDto } from './dto/auto-invest-plan.dto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { QueueService } from '../queue/queue.service';
 import { PinoLogger } from 'nestjs-pino';
+import { ConcentrationRiskService } from './concentration-risk.service';
 
 const INVESTOR_ID = 'investor-uuid-1234';
 
@@ -78,6 +79,7 @@ function makeServices() {
   return {
     riskScoringService: { computeScore: jest.fn().mockResolvedValue({ score: 30, rating: 'Low', breakdown: {} }) },
     notificationsService: { createNotification: jest.fn().mockResolvedValue({}) },
+    concentrationRiskService: { checkConcentration: jest.fn().mockResolvedValue(true) },
     queueService: { enqueueInvestmentFund: jest.fn().mockResolvedValue(undefined) },
     logger: { setContext: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
     dataSource: {},
@@ -103,6 +105,7 @@ describe('AutoInvestService — plan CRUD (#1001)', () => {
         { provide: getRepositoryToken(User), useValue: userRepo },
         { provide: RiskScoringService, useValue: svcs.riskScoringService },
         { provide: NotificationsService, useValue: svcs.notificationsService },
+        { provide: ConcentrationRiskService, useValue: svcs.concentrationRiskService },
         { provide: QueueService, useValue: svcs.queueService },
         { provide: PinoLogger, useValue: svcs.logger },
         { provide: DataSource, useValue: svcs.dataSource },
@@ -237,6 +240,13 @@ describe('AutoInvestService — allocation pipeline (#1001)', () => {
   let queueService: { enqueueInvestmentFund: jest.Mock };
   let notificationsService: { createNotification: jest.Mock };
   let riskScoringService: { computeScore: jest.Mock };
+  let concentrationRiskService: { checkConcentration: jest.Mock };
+  let logger: {
+    info: jest.Mock;
+    warn: jest.Mock;
+    error: jest.Mock;
+    debug: jest.Mock;
+  };
 
   beforeEach(async () => {
     const repos = makeRepos();
@@ -246,6 +256,8 @@ describe('AutoInvestService — allocation pipeline (#1001)', () => {
     queueService = svcs.queueService;
     notificationsService = svcs.notificationsService;
     riskScoringService = svcs.riskScoringService;
+    concentrationRiskService = svcs.concentrationRiskService;
+    logger = svcs.logger;
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -255,6 +267,10 @@ describe('AutoInvestService — allocation pipeline (#1001)', () => {
         { provide: getRepositoryToken(User), useValue: repos.userRepo },
         { provide: RiskScoringService, useValue: riskScoringService },
         { provide: NotificationsService, useValue: notificationsService },
+        {
+          provide: ConcentrationRiskService,
+          useValue: concentrationRiskService,
+        },
         { provide: QueueService, useValue: queueService },
         { provide: PinoLogger, useValue: svcs.logger },
         { provide: DataSource, useValue: svcs.dataSource },
@@ -297,6 +313,53 @@ describe('AutoInvestService — allocation pipeline (#1001)', () => {
           event: 'matched_awaiting_signature',
           dealId: 'deal-001',
           tokenAmount: 2,
+          amountUsd: 200,
+        }),
+      }),
+    );
+  });
+
+  it('skips and notifies when the planned investment breaches concentration limits', async () => {
+    concentrationRiskService.checkConcentration.mockResolvedValue(false);
+    const plan = mockPlan({
+      nextRunAt: new Date(Date.now() - 1000),
+      maxPositionUsd: 300 as any,
+      dailyCapUsd: 200 as any,
+    });
+    planRepo.find.mockResolvedValue([plan]);
+    planRepo.save.mockImplementation(async (p: any) => p);
+    dealRepo.find.mockResolvedValue([
+      {
+        id: 'deal-concentration',
+        status: 'open',
+        commodity: 'cocoa',
+        riskScore: 30,
+        totalValue: 10000,
+        totalInvested: 2000,
+      },
+    ]);
+
+    await service.runAllocationCycle();
+
+    expect(concentrationRiskService.checkConcentration).toHaveBeenCalledWith(
+      INVESTOR_ID,
+      'deal-concentration',
+      200,
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'concentration_limit_skipped',
+        dealId: 'deal-concentration',
+        amountUsd: 200,
+      }),
+      'Auto-invest: skipped deal due to concentration limits',
+    );
+    expect(notificationsService.createNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Auto-Invest: Concentration Limit Reached',
+        metadataJson: expect.objectContaining({
+          event: 'concentration_limit_skipped',
+          dealId: 'deal-concentration',
           amountUsd: 200,
         }),
       }),
