@@ -17,6 +17,12 @@ import {
   WebhookDeliveryStatus,
 } from './entities/webhook-delivery.entity';
 import { nextRetryDelayMs } from './webhook-retry';
+import {
+  computeWebhookSignature,
+  EVENT_ID_HEADER,
+  SIGNATURE_HEADER,
+  TIMESTAMP_HEADER,
+} from '../auth/webhook-signature.guard';
 
 const BATCH_SIZE = 50;
 /** Held by a worker while it delivers, so other replicas skip the row. */
@@ -44,7 +50,10 @@ export class WebhookDeliveryService {
     private readonly config: ConfigService,
   ) {}
 
-  sign(payload: string, secret: string): string {
+  sign(payload: string, secret: string, timestamp?: number | string): string {
+    if (timestamp !== undefined) {
+      return computeWebhookSignature(payload, timestamp, secret);
+    }
     return createHmac('sha256', secret).update(payload).digest('hex');
   }
 
@@ -120,6 +129,7 @@ export class WebhookDeliveryService {
     }
 
     const started = Date.now();
+    const timestamp = Math.floor(started / 1000);
     let statusCode: number | null = null;
     let error: string | null = null;
     try {
@@ -128,7 +138,13 @@ export class WebhookDeliveryService {
           timeout: 5000,
           headers: {
             'Content-Type': 'application/json',
-            'x-webhook-signature': this.sign(delivery.payload, sub.secret),
+            [TIMESTAMP_HEADER]: String(timestamp),
+            [EVENT_ID_HEADER]: delivery.id,
+            [SIGNATURE_HEADER]: this.sign(
+              delivery.payload,
+              sub.secret,
+              timestamp,
+            ),
             'x-webhook-event': delivery.event,
             'x-webhook-delivery': delivery.id,
           },
