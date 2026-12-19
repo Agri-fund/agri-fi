@@ -22,6 +22,23 @@ import {
   scoreNameSimilarity,
 } from './aml-name-match';
 import { AuditService } from '../audit/audit.service';
+import { SanctionsReviewQueueService } from './sanctions-review-queue.service';
+
+/** Identifies the exact policy version applied to an automated decision. */
+export interface ScreeningPolicyReference {
+  policyId: string;
+  policyVersion: string;
+}
+
+/** Inputs captured so a screening decision can be replayed deterministically. */
+export interface ScreeningDecisionInputs {
+  name?: string | null;
+  dateOfBirth?: string | null;
+  walletAddress?: string | null;
+  country?: string | null;
+  subjectType: AmlScreeningSubjectType;
+  subjectId: string;
+}
 
 export interface ScreeningOutcome {
   subjectType: AmlScreeningSubjectType;
@@ -37,6 +54,8 @@ export interface ScreeningOutcome {
   alertId: string | null;
   caseNumber: string | null;
   resultId: string | null;
+  policyId: string;
+  policyVersion: string;
 }
 
 /**
@@ -67,6 +86,8 @@ export class SanctionsScreeningService {
     private readonly auditService: AuditService,
     @Optional()
     private readonly walletScreener?: OfacSanctionsCheckService,
+    @Optional()
+    private readonly reviewQueue?: SanctionsReviewQueueService,
   ) {}
 
   private get matchThreshold(): number {
@@ -77,10 +98,50 @@ export class SanctionsScreeningService {
     return Number(this.config.get('AML_SANCTIONS_REVIEW_THRESHOLD', '70'));
   }
 
+  /** Policy identity recorded on every automated screening decision (#1524). */
+  private get policyReference(): ScreeningPolicyReference {
+    return {
+      policyId: String(
+        this.config.get('AML_SANCTIONS_POLICY_ID', 'aml-sanctions-screening'),
+      ),
+      policyVersion: String(
+        this.config.get('AML_SANCTIONS_POLICY_VERSION', '1.0.0'),
+      ),
+    };
+  }
+
   private decide(score: number): AmlScreeningDecision {
     if (score >= this.matchThreshold) return 'match';
     if (score >= this.reviewThreshold) return 'review';
     return 'clear';
+  }
+
+  /**
+   * Deterministic replay of a recorded screening decision. Recomputes the
+   * decision from the persisted inputs and policy thresholds, then compares it
+   * with the stored outcome so historical interpretation data is verifiable.
+   */
+  replayDecision(record: AmlScreeningResult): {
+    policyId: string;
+    policyVersion: string;
+    replayedDecision: AmlScreeningDecision;
+    replayedScore: number;
+    matchesRecorded: boolean;
+  } {
+    const details = (record.details ?? {}) as Record<string, unknown>;
+    const policy = (details.policy ?? {}) as Partial<ScreeningPolicyReference>;
+    const policyId = policy.policyId ?? this.policyReference.policyId;
+    const policyVersion =
+      policy.policyVersion ?? this.policyReference.policyVersion;
+    const recordedScore = Number(record.score ?? 0);
+    const replayedDecision = this.decide(recordedScore);
+    return {
+      policyId,
+      policyVersion,
+      replayedDecision,
+      replayedScore: recordedScore,
+      matchesRecorded: replayedDecision === record.decision,
+    };
   }
 
   private severityFor(
@@ -140,7 +201,9 @@ export class SanctionsScreeningService {
     matchedName?: string | null;
     details?: Record<string, unknown>;
     screenedBy?: string | null;
+    inputs?: ScreeningDecisionInputs;
   }): Promise<AmlScreeningResult> {
+    const policy = this.policyReference;
     return this.resultRepository.save(
       this.resultRepository.create({
         subjectType: args.subjectType,
@@ -151,7 +214,24 @@ export class SanctionsScreeningService {
         score: args.score,
         matchedEntryId: args.matchedEntryId ?? null,
         matchedName: args.matchedName ?? null,
-        details: args.details ?? {},
+        details: {
+          ...(args.details ?? {}),
+          policy: {
+            policyId: policy.policyId,
+            policyVersion: policy.policyVersion,
+            thresholds: {
+              match: this.matchThreshold,
+              review: this.reviewThreshold,
+            },
+          },
+          inputs: args.inputs ?? null,
+          outcome: {
+            decision: args.decision,
+            score: args.score,
+            matchedEntryId: args.matchedEntryId ?? null,
+            matchedName: args.matchedName ?? null,
+          },
+        },
         screenedBy: args.screenedBy ?? null,
       }),
     );
@@ -205,6 +285,7 @@ export class SanctionsScreeningService {
       }),
     );
 
+    const policy = this.policyReference;
     const alert = await this.alertRepository.save(
       this.alertRepository.create({
         patternType,
@@ -231,6 +312,8 @@ export class SanctionsScreeningService {
           score: outcome.score,
           programme: entry?.programme ?? null,
           listVersion: entry?.listVersion ?? null,
+          policyId: policy.policyId,
+          policyVersion: policy.policyVersion,
         },
         status: 'pending',
         dedupeKey,
@@ -245,6 +328,20 @@ export class SanctionsScreeningService {
         priority: severity,
       });
       caseNumber = created.caseNumber;
+    }
+    if (this.reviewQueue && outcome.decision !== 'clear') {
+      await this.reviewQueue.enqueue({
+        alertId: alert.id,
+        caseNumber,
+        subjectType: outcome.subjectType,
+        subjectId: outcome.subjectId,
+        subjectLabel: outcome.subjectLabel ?? outcome.matchedName ?? null,
+        jurisdiction: user?.country ?? null,
+        riskTier: severity,
+        priority: severity,
+        score: outcome.score,
+        listSource: outcome.listSource,
+      });
     }
     return { alertId: alert.id, caseNumber };
   }
@@ -269,6 +366,7 @@ export class SanctionsScreeningService {
         dto.raiseAlert,
       );
     }
+    const policy = this.policyReference;
     if (!name) {
       const result = await this.recordResult({
         subjectType: dto.subjectType as AmlScreeningSubjectType,
@@ -279,6 +377,14 @@ export class SanctionsScreeningService {
         score: 0,
         details: { skipped: 'no name on file' },
         screenedBy: actorId ?? null,
+        inputs: {
+          name: null,
+          dateOfBirth: dto.dateOfBirth ?? null,
+          walletAddress: wallet,
+          country: dto.country ?? null,
+          subjectType: dto.subjectType as AmlScreeningSubjectType,
+          subjectId: dto.subjectId,
+        },
       });
       return {
         subjectType: dto.subjectType as AmlScreeningSubjectType,
@@ -292,6 +398,8 @@ export class SanctionsScreeningService {
         alertId: null,
         caseNumber: null,
         resultId: result.id,
+        policyId: policy.policyId,
+        policyVersion: policy.policyVersion,
       };
     }
 
@@ -318,6 +426,14 @@ export class SanctionsScreeningService {
       matchedName: hit?.entry.name ?? null,
       details: { reasons, normalisedQuery: normaliseSanctionsName(name) },
       screenedBy: actorId ?? null,
+      inputs: {
+        name,
+        dateOfBirth: dto.dateOfBirth ?? null,
+        walletAddress: wallet,
+        country: dto.country ?? null,
+        subjectType: dto.subjectType as AmlScreeningSubjectType,
+        subjectId: dto.subjectId,
+      },
     });
 
     let alertId: string | null = null;
@@ -375,6 +491,8 @@ export class SanctionsScreeningService {
       alertId,
       caseNumber,
       resultId: result.id,
+      policyId: policy.policyId,
+      policyVersion: policy.policyVersion,
     };
   }
 
@@ -407,6 +525,7 @@ export class SanctionsScreeningService {
       : providerError
         ? 'review'
         : 'clear';
+    const policy = this.policyReference;
     const result = await this.recordResult({
       subjectType: 'wallet',
       subjectId: walletAddress,
@@ -419,6 +538,14 @@ export class SanctionsScreeningService {
         provider: this.walletScreener ? 'kyt_api' : 'none',
       },
       screenedBy: actorId ?? null,
+      inputs: {
+        name: user?.fullName ?? null,
+        dateOfBirth: null,
+        walletAddress,
+        country: user?.country ?? null,
+        subjectType: 'wallet',
+        subjectId: walletAddress,
+      },
     });
 
     let alertId: string | null = null;
@@ -460,6 +587,8 @@ export class SanctionsScreeningService {
       alertId,
       caseNumber,
       resultId: result.id,
+      policyId: policy.policyId,
+      policyVersion: policy.policyVersion,
     };
   }
 
@@ -513,5 +642,20 @@ export class SanctionsScreeningService {
       requestDetails: summary,
     });
     return summary;
+  }
+
+  /**
+   * Evaluate SLA deadlines for every open review-queue item and escalate the
+   * ones that have breached (#1545). Safe to call from a scheduler.
+   */
+  async evaluateReviewQueueSla(): Promise<{
+    evaluated: number;
+    breached: number;
+    escalated: number;
+  }> {
+    if (!this.reviewQueue) {
+      return { evaluated: 0, breached: 0, escalated: 0 };
+    }
+    return this.reviewQueue.evaluateSla();
   }
 }

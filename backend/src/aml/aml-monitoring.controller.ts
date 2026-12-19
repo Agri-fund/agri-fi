@@ -26,6 +26,7 @@ import { AmlCaseService } from './aml-case.service';
 import { TransactionMonitoringService } from './transaction-monitoring.service';
 import { SanctionsListService } from './sanctions-list.service';
 import { SanctionsScreeningService } from './sanctions-screening.service';
+import { SanctionsReviewQueueService } from './sanctions-review-queue.service';
 import { SarGenerationService } from './sar-generation.service';
 import { RegulatoryReportingService } from './regulatory-reporting.service';
 import {
@@ -35,6 +36,8 @@ import {
   GenerateSarDto,
   ImportSanctionsListDto,
   ListAmlAlertsQueryDto,
+  ListSanctionsQueueQueryDto,
+  ReassignSanctionsQueueItemDto,
   RunSweepDto,
   ScreenSubjectDto,
   SubmitSarDto,
@@ -42,6 +45,7 @@ import {
   UpdateAmlCaseDto,
   UpdateAmlRuleDto,
   UpsertSanctionsEntryDto,
+  UpsertSanctionsSlaThresholdDto,
 } from './dto/aml-monitoring.dto';
 
 interface AuthenticatedRequest {
@@ -72,6 +76,7 @@ export class AmlMonitoringController {
     private readonly caseService: AmlCaseService,
     private readonly sanctionsList: SanctionsListService,
     private readonly screening: SanctionsScreeningService,
+    private readonly reviewQueue: SanctionsReviewQueueService,
     private readonly sars: SarGenerationService,
     private readonly reporting: RegulatoryReportingService,
   ) {}
@@ -325,6 +330,94 @@ export class AmlMonitoringController {
   })
   rescreen() {
     return this.screening.rescreenVerifiedUsers();
+  }
+
+  // ------------------------------------------------- sanctions review queue
+
+  @Get('screening/queue')
+  @ApiOperation({
+    summary:
+      'Sanctions screening review queue with age, priority and reviewer',
+  })
+  listScreeningQueue(@Query() query: ListSanctionsQueueQueryDto) {
+    return this.reviewQueue.listQueue(query);
+  }
+
+  @Get('screening/queue/summary')
+  @ApiOperation({
+    summary: 'Queue roll-up: open items, breaches and escalations',
+  })
+  screeningQueueSummary() {
+    return this.reviewQueue.summary();
+  }
+
+  @Get('screening/queue/breaches')
+  @ApiOperation({ summary: 'Pending decisions that have breached their SLA' })
+  screeningQueueBreaches() {
+    return this.reviewQueue.breachedItems();
+  }
+
+  @Get('screening/queue/:id')
+  @ApiOperation({
+    summary: 'Queue item detail including its decision history',
+  })
+  getScreeningQueueItem(@Param('id') id: string) {
+    return this.reviewQueue.getItem(id);
+  }
+
+  @Post('screening/queue/:id/reassign')
+  @HttpCode(200)
+  @ApiOperation({
+    summary:
+      'Reassign a pending decision; prior assignments stay in the history',
+  })
+  reassignScreeningQueueItem(
+    @Request() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: ReassignSanctionsQueueItemDto,
+  ) {
+    return this.reviewQueue.reassign(id, dto, req.user.id);
+  }
+
+  @Post('screening/queue/:id/escalate')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Escalate a breached item and emit operational alerts',
+  })
+  escalateScreeningQueueItem(
+    @Request() req: AuthenticatedRequest,
+    @Param('id') id: string,
+  ) {
+    return this.reviewQueue.escalate(id, req.user.id);
+  }
+
+  @Post('screening/queue/escalate-breaches')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Sweep the queue and escalate every breached pending decision',
+  })
+  escalateScreeningQueueBreaches(@Request() req: AuthenticatedRequest) {
+    return this.reviewQueue.escalateBreaches(req.user.id);
+  }
+
+  @Get('screening/sla-thresholds')
+  @ApiOperation({
+    summary: 'Configured SLA thresholds by jurisdiction and risk tier',
+  })
+  listScreeningSlaThresholds() {
+    return this.reviewQueue.listThresholds();
+  }
+
+  @Post('screening/sla-thresholds')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Create or update the SLA threshold for a jurisdiction/tier',
+  })
+  upsertScreeningSlaThreshold(
+    @Request() req: AuthenticatedRequest,
+    @Body() dto: UpsertSanctionsSlaThresholdDto,
+  ) {
+    return this.reviewQueue.upsertThreshold(dto, req.user.id);
   }
 
   // ------------------------------------------------------------------- SAR

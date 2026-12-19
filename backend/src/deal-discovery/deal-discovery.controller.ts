@@ -13,7 +13,11 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '@nestjs/passport';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { DealDiscoveryService } from './deal-discovery.service';
-import { CreateSavedSearchDto, RecordSearchDto } from './dto/saved-search.dto';
+import {
+  CreateSavedSearchDto,
+  ListDealsQueryDto,
+  RecordSearchDto,
+} from './dto/saved-search.dto';
 
 /** Saved searches, search history and deal comparison for the marketplace (#1149). */
 @ApiTags('deal-discovery')
@@ -66,6 +70,15 @@ export class DealDiscoveryController {
   async clearHistory(@CurrentUser('id') userId: string) {
     await this.service.clearHistory(userId);
     return { ok: true };
+  }
+
+  @Get('deals')
+  @ApiOperation({
+    summary:
+      'List deals with server-side pagination, stable sorting and filtering',
+  })
+  listDeals(@Query() query: ListDealsQueryDto) {
+    return this.service.listDeals(query);
   }
 
   @Get('compare')

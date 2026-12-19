@@ -42,11 +42,32 @@ export interface InvestorShareEntry {
   shareBps: number;
 }
 
+export interface ContractPauseStatus {
+  contractId: string;
+  paused: boolean;
+  status: string | null;
+  checkedAt: string;
+  source: 'campaign_state' | 'is_paused';
+}
+
+export class ContractPausedError extends Error {
+  readonly code = 'CONTRACT_PAUSED';
+
+  constructor(contractId: string) {
+    super(`Contract operations are paused for ${contractId}`);
+    this.name = 'ContractPausedError';
+  }
+}
+
 @Injectable()
 export class SorobanService {
   private readonly rpcServer: rpc.Server;
   private readonly networkPassphrase: string;
   private readonly platformKeypair: Keypair;
+  private readonly pauseStatusCache = new Map<
+    string,
+    { status: ContractPauseStatus; expiresAt: number }
+  >();
 
   constructor(
     private readonly config: ConfigService,
@@ -236,6 +257,7 @@ export class SorobanService {
   }
 
   async approveCampaign(contractId: string): Promise<string> {
+    await this.requireCampaignNotPaused(contractId);
     const args = [new Address(this.platformKeypair.publicKey()).toScVal()];
     return this.invokeContract(contractId, 'approve', args);
   }
@@ -244,6 +266,7 @@ export class SorobanService {
     contractId: string,
     milestoneIndex: number,
   ): Promise<string> {
+    await this.requireCampaignNotPaused(contractId);
     const args = [
       new Address(this.platformKeypair.publicKey()).toScVal(),
       nativeToScVal(milestoneIndex, { type: 'u32' }),
@@ -255,6 +278,7 @@ export class SorobanService {
     contractId: string,
     revenueAmount: bigint,
   ): Promise<string> {
+    await this.requireCampaignNotPaused(contractId);
     const args = [
       new Address(this.platformKeypair.publicKey()).toScVal(),
       nativeToScVal(revenueAmount, { type: 'i128' }),
@@ -264,10 +288,34 @@ export class SorobanService {
 
   async pauseCampaign(contractId: string): Promise<string> {
     const args = [new Address(this.platformKeypair.publicKey()).toScVal()];
-    return this.invokeContract(contractId, 'pause', args);
+    const txHash = await this.invokeContract(contractId, 'pause', args);
+    this.invalidatePauseStatus(contractId);
+    return txHash;
+  }
+
+  async unpauseCampaign(contractId: string): Promise<string> {
+    const args = [new Address(this.platformKeypair.publicKey()).toScVal()];
+    const txHash = await this.invokeContract(contractId, 'unpause', args);
+    this.invalidatePauseStatus(contractId);
+    return txHash;
+  }
+
+  async pauseContract(contractId: string): Promise<string> {
+    const args = [new Address(this.platformKeypair.publicKey()).toScVal()];
+    const txHash = await this.invokeContract(contractId, 'pause', args);
+    this.invalidatePauseStatus(contractId);
+    return txHash;
+  }
+
+  async unpauseContract(contractId: string): Promise<string> {
+    const args = [new Address(this.platformKeypair.publicKey()).toScVal()];
+    const txHash = await this.invokeContract(contractId, 'unpause', args);
+    this.invalidatePauseStatus(contractId);
+    return txHash;
   }
 
   async markCampaignFailed(contractId: string): Promise<string> {
+    await this.requireCampaignNotPaused(contractId);
     const args = [new Address(this.platformKeypair.publicKey()).toScVal()];
     return this.invokeContract(contractId, 'mark_failed', args);
   }
@@ -276,6 +324,7 @@ export class SorobanService {
     contractId: string,
     investorAddress: string,
   ): Promise<string> {
+    await this.requireCampaignNotPaused(contractId);
     const args = [
       new Address(this.platformKeypair.publicKey()).toScVal(),
       new Address(investorAddress).toScVal(),
@@ -284,7 +333,101 @@ export class SorobanService {
   }
 
   async getCampaignState(contractId: string): Promise<unknown> {
-    return this.readContract(contractId, 'get_state', []);
+    const state = await this.readContract(contractId, 'get_state', []);
+    if (state && typeof state === 'object') {
+      const record = state as Record<string, unknown>;
+      const status =
+        typeof record.status === 'string'
+          ? record.status
+          : typeof record.status === 'number'
+            ? String(record.status)
+            : null;
+      return {
+        ...record,
+        paused: status?.toLowerCase() === 'paused',
+        pauseStatus: status?.toLowerCase() === 'paused' ? 'paused' : 'active',
+      };
+    }
+    return state;
+  }
+
+  invalidatePauseStatus(contractId: string): void {
+    this.pauseStatusCache.delete(contractId);
+  }
+
+  async getContractPauseStatus(contractId: string): Promise<ContractPauseStatus> {
+    const configuredTtl = this.config.get(
+      'SOROBAN_PAUSE_STATUS_CACHE_TTL_MS',
+      '5000',
+    );
+    const ttlMs =
+      typeof configuredTtl === 'string' && configuredTtl.trim() === ''
+        ? 5000
+        : Number(configuredTtl);
+    const cacheTtl = Number.isFinite(ttlMs) ? Math.max(0, ttlMs) : 5000;
+    const cached = this.pauseStatusCache.get(contractId);
+    if (cached && cached.expiresAt > Date.now()) return cached.status;
+
+    let status: string | null = null;
+    let paused = false;
+    let source: ContractPauseStatus['source'] = 'campaign_state';
+
+    try {
+      const state = await this.readContract(contractId, 'get_state', []);
+      if (state && typeof state === 'object') {
+        const record = state as Record<string, unknown>;
+        status =
+          typeof record.status === 'string'
+            ? record.status
+            : typeof record.status === 'number'
+              ? String(record.status)
+              : null;
+        paused =
+          status?.toLowerCase() === 'paused' ||
+          record.paused === true;
+      }
+    } catch {
+      try {
+        const result = await this.readContract(contractId, 'is_paused', []);
+        paused = result === true;
+        status = paused ? 'Paused' : 'Active';
+        source = 'is_paused';
+      } catch {
+        paused = false;
+        status = null;
+      }
+    }
+
+    const result: ContractPauseStatus = {
+      contractId,
+      paused,
+      status,
+      checkedAt: new Date().toISOString(),
+      source,
+    };
+    this.pauseStatusCache.set(contractId, {
+      status: result,
+      expiresAt: Date.now() + cacheTtl,
+    });
+    return result;
+  }
+
+  async isCampaignPaused(contractId: string): Promise<boolean> {
+    return (await this.getContractPauseStatus(contractId)).paused;
+  }
+
+  async isContractPaused(contractId: string): Promise<boolean> {
+    return this.isCampaignPaused(contractId);
+  }
+
+  async requireCampaignNotPaused(contractId: string): Promise<void> {
+    if (await this.isCampaignPaused(contractId)) {
+      throw new ContractPausedError(contractId);
+    }
+  }
+
+  async requireContractNotPaused(contractId: string): Promise<void> {
+    await this.requireCampaignNotPaused(contractId);
   }
 
   async getInvestorOwnership(
@@ -312,6 +455,7 @@ export class SorobanService {
     contractId: string,
     milestoneIndex: number,
   ): Promise<string> {
+    await this.requireCampaignNotPaused(contractId);
     const args = [
       new Address(this.platformKeypair.publicKey()).toScVal(),
       nativeToScVal(milestoneIndex, { type: 'u32' }),
@@ -327,6 +471,7 @@ export class SorobanService {
     milestoneIndex: number,
     uri: string,
   ): Promise<string> {
+    await this.requireCampaignNotPaused(contractId);
     const args = [
       new Address(this.platformKeypair.publicKey()).toScVal(),
       nativeToScVal(milestoneIndex, { type: 'u32' }),
@@ -344,6 +489,7 @@ export class SorobanService {
     contractId: string,
     milestoneIndex: number,
   ): Promise<string> {
+    await this.requireCampaignNotPaused(contractId);
     const args = [
       new Address(this.platformKeypair.publicKey()).toScVal(),
       nativeToScVal(milestoneIndex, { type: 'u32' }),
@@ -490,6 +636,7 @@ export class SorobanService {
     sellerAddress: string,
     amountStroops: number,
   ): Promise<string> {
+    await this.requireContractNotPaused(settlementContractId);
     const args = [
       new Address(buyerAddress).toScVal(),
       nativeToScVal(orderId, { type: 'string' }),
@@ -504,6 +651,7 @@ export class SorobanService {
     settlementContractId: string,
     orderId: string,
   ): Promise<string> {
+    await this.requireContractNotPaused(settlementContractId);
     const args = [
       new Address(this.platformKeypair.publicKey()).toScVal(),
       nativeToScVal(orderId, { type: 'string' }),
@@ -515,6 +663,7 @@ export class SorobanService {
     settlementContractId: string,
     orderId: string,
   ): Promise<string> {
+    await this.requireContractNotPaused(settlementContractId);
     const args = [
       new Address(this.platformKeypair.publicKey()).toScVal(),
       nativeToScVal(orderId, { type: 'string' }),

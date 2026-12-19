@@ -15,6 +15,10 @@ export interface RetryPolicyOptions {
   factor: number;
   /** Whether to add random jitter to the computed delay. */
   jitter: boolean;
+  /** Optional bounded jitter ratio in [0, 1] (default: 0.2 when jitter=true). */
+  jitterRatio?: number;
+  /** Optional random generator in [0, 1) for deterministic testing. */
+  randomFn?: () => number;
 }
 
 export interface RetryPolicy extends RetryPolicyOptions {
@@ -31,14 +35,25 @@ export interface RetryPolicy extends RetryPolicyOptions {
  * Factory: build a RetryPolicy from options.
  */
 export function createRetryPolicy(opts: RetryPolicyOptions): RetryPolicy {
+  const jitterRatio = Math.min(1, Math.max(0, opts.jitterRatio ?? 0.2));
+  const randomFn = opts.randomFn ?? Math.random;
   return {
     ...opts,
+    jitterRatio,
     nextAttemptMs(attempt: number): number {
-      const base = opts.baseDelayMs * Math.pow(opts.factor, attempt - 1);
+      const normalizedAttempt = Math.max(1, attempt);
+      const base =
+        opts.baseDelayMs * Math.pow(opts.factor, normalizedAttempt - 1);
       const capped = Math.min(base, opts.maxDelayMs);
-      if (!opts.jitter) return capped;
-      // Add up to 20 % random jitter
-      return Math.floor(capped * (1 + 0.2 * Math.random()));
+      if (!opts.jitter || jitterRatio === 0) return capped;
+      const minBound = Math.max(0, Math.floor(capped * (1 - jitterRatio)));
+      const maxBound = Math.min(
+        opts.maxDelayMs,
+        Math.ceil(capped * (1 + jitterRatio)),
+      );
+      const span = Math.max(0, maxBound - minBound);
+      const sampled = minBound + Math.floor(randomFn() * (span + 1));
+      return Math.min(maxBound, Math.max(minBound, sampled));
     },
     isExhausted(attempt: number): boolean {
       return attempt >= opts.maxAttempts;

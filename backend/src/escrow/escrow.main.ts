@@ -32,6 +32,8 @@ async function bootstrap() {
     },
   );
 
+  app.enableShutdownHooks();
+
   await app.startAllMicroservices();
   console.log(
     'Escrow microservices running:\n' +

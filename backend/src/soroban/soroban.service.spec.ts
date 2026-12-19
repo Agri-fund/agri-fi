@@ -82,4 +82,29 @@ describe('SorobanService project factory deployment', () => {
     ).rejects.toThrow('Campaign fee must be between 0 and 10000 bps');
     expect(invoke).not.toHaveBeenCalled();
   });
+
+  it('caches pause state and invalidates stale cache after resume', async () => {
+    const read = jest
+      .spyOn(service, 'readContract')
+      .mockResolvedValueOnce({ status: 'Paused' })
+      .mockResolvedValueOnce({ status: 'Open' });
+
+    await expect(service.isCampaignPaused('CCAMPAIGN')).resolves.toBe(true);
+    await expect(service.isCampaignPaused('CCAMPAIGN')).resolves.toBe(true);
+    expect(read).toHaveBeenCalledTimes(1);
+
+    service.invalidatePauseStatus('CCAMPAIGN');
+    await expect(service.isCampaignPaused('CCAMPAIGN')).resolves.toBe(false);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects mutating campaign workflows while paused with a stable error', async () => {
+    jest
+      .spyOn(service, 'readContract')
+      .mockResolvedValue({ status: 'Paused' });
+
+    await expect(service.approveCampaign('CCAMPAIGN')).rejects.toMatchObject({
+      code: 'CONTRACT_PAUSED',
+    });
+  });
 });

@@ -22,6 +22,7 @@ import { TradeDeal } from '../trade-deals/entities/trade-deal.entity';
 import { RiskScoringService } from '../trade-deals/risk-scoring.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { User } from '../auth/entities/user.entity';
+import { ConcentrationRiskService } from './concentration-risk.service';
 
 /** How many open deals to evaluate per plan run (prevents runaway scans) */
 const MAX_DEALS_TO_EVALUATE = 20;
@@ -130,6 +131,7 @@ export class AutoInvestService {
     private readonly userRepo: Repository<User>,
     private readonly riskScoringService: RiskScoringService,
     private readonly notificationsService: NotificationsService,
+    private readonly concentrationRiskService: ConcentrationRiskService,
     private readonly logger: PinoLogger,
   ) {
     (this.logger as any).setContext(AutoInvestService.name);
@@ -483,12 +485,37 @@ export class AutoInvestService {
       return;
     }
 
+    const amountUsdForInvestment = tokenAmount * 100;
+    const concentrationAllowed =
+      await this.concentrationRiskService.checkConcentration(
+        plan.investorId,
+        selectedDeal.id,
+        amountUsdForInvestment,
+      );
+    if (!concentrationAllowed) {
+      this.logger.info(
+        {
+          event: 'concentration_limit_skipped',
+          planId: plan.id,
+          dealId: selectedDeal.id,
+          amountUsd: amountUsdForInvestment,
+        },
+        'Auto-invest: skipped deal due to concentration limits',
+      );
+      await this.advancePlanSchedule(plan, now);
+      await this.notifyInvestor(plan, 'concentration_limit_skipped', {
+        dealId: selectedDeal.id,
+        amountUsd: amountUsdForInvestment,
+      });
+      return;
+    }
+
     this.logger.info(
       {
         planId: plan.id,
         dealId: selectedDeal.id,
         tokenAmount,
-        amountUsd: tokenAmount * 100,
+        amountUsd: amountUsdForInvestment,
       },
       'Auto-invest: matched deal requires an investor-signed transaction',
     );
@@ -497,7 +524,7 @@ export class AutoInvestService {
     await this.notifyInvestor(plan, 'matched_awaiting_signature', {
       dealId: selectedDeal.id,
       tokenAmount,
-      amountUsd: tokenAmount * 100,
+      amountUsd: amountUsdForInvestment,
     });
   }
 
@@ -511,7 +538,8 @@ export class AutoInvestService {
     event:
       | 'matched_awaiting_signature'
       | 'skipped_no_deals'
-      | 'skipped_no_eligible_deals',
+      | 'skipped_no_eligible_deals'
+      | 'concentration_limit_skipped',
     meta?: Record<string, unknown>,
   ): Promise<void> {
     try {
@@ -527,6 +555,10 @@ export class AutoInvestService {
         skipped_no_eligible_deals: {
           title: 'Auto-Invest: No Eligible Deals',
           message: 'Your auto-invest plan ran but no deals matched your risk/commodity filters.',
+        },
+        concentration_limit_skipped: {
+          title: 'Auto-Invest: Concentration Limit Reached',
+          message: `Your planned investment in deal ${meta?.dealId} for $${meta?.amountUsd} was skipped because it would breach your portfolio concentration limits.`,
         },
       };
 

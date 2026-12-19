@@ -9,6 +9,7 @@ import {
   HttpStatus,
   ConflictException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -22,7 +23,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { RolesGuard, MfaGuard } from '../common/guards';
 import { Roles } from '../auth/decorators/roles.decorator';
-import { SorobanService } from './soroban.service';
+import { ContractPausedError, SorobanService } from './soroban.service';
 import { ReleaseMilestoneDto } from './dto/release-milestone.dto';
 import { DistributeRevenueDto } from './dto/distribute-revenue.dto';
 import { ConfirmDeliveryDto } from './dto/confirm-delivery.dto';
@@ -32,6 +33,7 @@ import {
   DisputeEvidenceDto,
   DisputeMilestoneDto,
 } from './dto/dispute.dto';
+import { AuditService } from '../audit/audit.service';
 
 const DISPUTE_CONFLICT_SCHEMA = {
   type: 'object',
@@ -51,6 +53,8 @@ export class SorobanController {
     private readonly sorobanService: SorobanService,
     @InjectRepository(ContractDispute)
     private readonly disputeRepo: Repository<ContractDispute>,
+    @Optional()
+    private readonly auditService?: AuditService,
   ) {}
 
   @Get('campaign/:contractId/state')
@@ -77,7 +81,9 @@ export class SorobanController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Admin: approve funded campaign on-chain' })
   async approveCampaign(@Param('contractId') contractId: string) {
-    const txHash = await this.sorobanService.approveCampaign(contractId);
+    const txHash = await this.sorobanService
+      .approveCampaign(contractId)
+      .catch((error) => this.rethrowContractPaused(error, contractId));
     return { txHash };
   }
 
@@ -89,10 +95,9 @@ export class SorobanController {
     @Param('contractId') contractId: string,
     @Body() dto: ReleaseMilestoneDto,
   ) {
-    const txHash = await this.sorobanService.releaseMilestone(
-      contractId,
-      dto.milestoneIndex,
-    );
+    const txHash = await this.sorobanService
+      .releaseMilestone(contractId, dto.milestoneIndex)
+      .catch((error) => this.rethrowContractPaused(error, contractId));
     return { txHash };
   }
 
@@ -104,10 +109,9 @@ export class SorobanController {
     @Param('contractId') contractId: string,
     @Body() dto: DistributeRevenueDto,
   ) {
-    const txHash = await this.sorobanService.distributeRevenue(
-      contractId,
-      BigInt(dto.revenueAmountStroops),
-    );
+    const txHash = await this.sorobanService
+      .distributeRevenue(contractId, BigInt(dto.revenueAmountStroops))
+      .catch((error) => this.rethrowContractPaused(error, contractId));
     return { txHash };
   }
 
@@ -116,7 +120,70 @@ export class SorobanController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Admin: emergency pause campaign' })
   async pauseCampaign(@Param('contractId') contractId: string) {
-    const txHash = await this.sorobanService.pauseCampaign(contractId);
+    const txHash = await this.sorobanService
+      .pauseCampaign(contractId)
+      .catch((error) => this.rethrowContractPaused(error, contractId));
+    await this.auditService?.logEvent({
+      route: 'POST /v1/soroban/campaign/:contractId/pause',
+      action: 'contract.pause',
+      resourceType: 'soroban_contract',
+      resourceId: contractId,
+      requestDetails: { contractId, txHash },
+      statusCode: 200,
+    });
+    return { txHash };
+  }
+
+  @Post('campaign/:contractId/unpause')
+  @Roles('admin')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Admin: resume campaign operations' })
+  async unpauseCampaign(@Param('contractId') contractId: string) {
+    const txHash = await this.sorobanService
+      .unpauseCampaign(contractId)
+      .catch((error) => this.rethrowContractPaused(error, contractId));
+    await this.auditService?.logEvent({
+      route: 'POST /v1/soroban/campaign/:contractId/unpause',
+      action: 'contract.resume',
+      resourceType: 'soroban_contract',
+      resourceId: contractId,
+      requestDetails: { contractId, txHash },
+      statusCode: 200,
+    });
+    return { txHash };
+  }
+
+  @Post('contract/:contractId/pause')
+  @Roles('admin')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Admin: pause an on-chain contract' })
+  async pauseContract(@Param('contractId') contractId: string) {
+    const txHash = await this.sorobanService.pauseContract(contractId);
+    await this.auditService?.logEvent({
+      route: 'POST /v1/soroban/contract/:contractId/pause',
+      action: 'contract.pause',
+      resourceType: 'soroban_contract',
+      resourceId: contractId,
+      statusCode: 200,
+      requestDetails: { contractId, txHash },
+    });
+    return { txHash };
+  }
+
+  @Post('contract/:contractId/unpause')
+  @Roles('admin')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Admin: resume an on-chain contract' })
+  async unpauseContract(@Param('contractId') contractId: string) {
+    const txHash = await this.sorobanService.unpauseContract(contractId);
+    await this.auditService?.logEvent({
+      route: 'POST /v1/soroban/contract/:contractId/unpause',
+      action: 'contract.resume',
+      resourceType: 'soroban_contract',
+      resourceId: contractId,
+      statusCode: 200,
+      requestDetails: { contractId, txHash },
+    });
     return { txHash };
   }
 
@@ -125,7 +192,9 @@ export class SorobanController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Admin: mark campaign as failed (enables refunds)' })
   async failCampaign(@Param('contractId') contractId: string) {
-    const txHash = await this.sorobanService.markCampaignFailed(contractId);
+    const txHash = await this.sorobanService
+      .markCampaignFailed(contractId)
+      .catch((error) => this.rethrowContractPaused(error, contractId));
     return { txHash };
   }
 
@@ -146,10 +215,9 @@ export class SorobanController {
     @Param('contractId') contractId: string,
     @Body() dto: ConfirmDeliveryDto,
   ) {
-    const txHash = await this.sorobanService.confirmMarketplaceDelivery(
-      contractId,
-      dto.orderId,
-    );
+    const txHash = await this.sorobanService
+      .confirmMarketplaceDelivery(contractId, dto.orderId)
+      .catch((error) => this.rethrowContractPaused(error, contractId));
     return { txHash };
   }
 
@@ -159,10 +227,9 @@ export class SorobanController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Admin: process buyer refund with MFA protection' })
   async refund(@Body() dto: { contractId: string; orderId: string }) {
-    const txHash = await this.sorobanService.refundMarketplaceBuyer(
-      dto.contractId,
-      dto.orderId,
-    );
+    const txHash = await this.sorobanService
+      .refundMarketplaceBuyer(dto.contractId, dto.orderId)
+      .catch((error) => this.rethrowContractPaused(error, dto.contractId));
     return { txHash };
   }
 
@@ -177,10 +244,9 @@ export class SorobanController {
     @Param('contractId') contractId: string,
     @Body() dto: ConfirmDeliveryDto,
   ) {
-    const txHash = await this.sorobanService.refundMarketplaceBuyer(
-      contractId,
-      dto.orderId,
-    );
+    const txHash = await this.sorobanService
+      .refundMarketplaceBuyer(contractId, dto.orderId)
+      .catch((error) => this.rethrowContractPaused(error, contractId));
     return { txHash };
   }
 
@@ -317,6 +383,24 @@ export class SorobanController {
     return { votingWindowSecs, arbitratorPool };
   }
 
+  private rethrowContractPaused(error: unknown, contractId: string): never {
+    const paused =
+      error instanceof ContractPausedError ||
+      (error instanceof Error &&
+        (error.message.includes('CONTRACT_PAUSED') ||
+          error.message.includes('contract is paused') ||
+          error.message.includes('Contract operations are paused')));
+    if (paused) {
+      throw new ConflictException({
+        statusCode: HttpStatus.CONFLICT,
+        code: 'CONTRACT_PAUSED',
+        contractId,
+        message: 'Contract operations are paused.',
+      });
+    }
+    throw error;
+  }
+
   /**
    * `DISPUTE_ACTIVE` (15), `VOTING_WINDOW_CLOSED` (19) and `VOTING_NOT_OVER`
    * (20) all come back from `simulateTransaction` as plain errors, so the
@@ -328,6 +412,17 @@ export class SorobanController {
     milestoneIndex: number,
   ): never {
     const message = error instanceof Error ? error.message : String(error);
+    if (
+      error instanceof ContractPausedError ||
+      message.includes('CONTRACT_PAUSED') ||
+      message.includes('Contract operations are paused')
+    ) {
+      throw new ConflictException({
+        statusCode: HttpStatus.CONFLICT,
+        code: 'CONTRACT_PAUSED',
+        message: 'Contract operations are paused.',
+      });
+    }
     const match = message.match(/contract error code:\s*(\d+)/i);
     const code = match ? DISPUTE_ERROR_CODES[Number(match[1])] : undefined;
 

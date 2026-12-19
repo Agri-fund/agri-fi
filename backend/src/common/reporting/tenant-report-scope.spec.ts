@@ -8,6 +8,13 @@ import {
   resolveReportScope,
 } from './tenant-report-scope';
 import { ComplianceReportService } from '../../compliance/compliance-report.service';
+jest.mock('../../audit/audit.interceptor', () => ({
+  AuditInterceptor: class AuditInterceptor {},
+}), { virtual: true });
+jest.mock('../../compliance/accountable-audit-export.service', () => ({
+  AccountableAuditExportService: class AccountableAuditExportService {},
+}), { virtual: true });
+
 import { ComplianceController } from '../../compliance/compliance.controller';
 
 jest.mock('@aws-sdk/client-s3', () => ({
@@ -234,7 +241,7 @@ describe('Tenant Isolation in Cross-Table Report Queries (#1499)', () => {
         {} as any,
         auditService as any,
       );
-      const controller = new ComplianceController(service);
+      const controller = new ComplianceController(service, {} as any);
 
       return {
         service,

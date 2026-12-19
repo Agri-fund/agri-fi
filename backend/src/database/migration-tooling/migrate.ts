@@ -112,40 +112,46 @@ async function up(ds: DataSource, tracker: MigrationTracker) {
 
   const backupFile = doBackup(ds);
   const before = await snapshotSchema(ds);
-
-  // Instrument each migration's up() so every migration is tracked individually.
-  for (const m of ds.migrations) {
-    const name = m.name || m.constructor.name;
-    if (!pending.includes(name)) continue;
-    const original = m.up.bind(m);
-    m.up = async (qr) => {
-      const id = await tracker.start({
+  const attempts = new Map<string, { id: number; startedAt: number }>();
+  for (const name of pending) {
+    attempts.set(name, {
+      id: await tracker.start({
         migrationName: name, version: extractVersion(name), direction: 'up', status: 'running',
         environment: ENV, backupFile, executedBy: executor(), gitSha: gitSha(),
-      });
-      const t0 = Date.now();
-      try {
-        await original(qr);
-        await tracker.finish(id, 'success', Date.now() - t0);
-        console.log(`✔ ${name} (${Date.now() - t0}ms)`);
-      } catch (e: any) {
-        await tracker.finish(id, 'failed', Date.now() - t0, e.message);
-        console.error(`✖ ${name} failed: ${e.message}`);
-        throw e;
-      }
-    };
+      }),
+      startedAt: Date.now(),
+    });
   }
   try {
     await ds.runMigrations({ transaction: 'each' });
   } catch (e) {
-    if (backupFile && flag('restore-on-fail')) restoreDatabase(conn(ds), backupFile);
+    const message = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    for (const [name, attempt] of attempts) {
+      await tracker.finish(attempt.id, 'failed', Date.now() - attempt.startedAt, message);
+    }
+    if (backupFile && flag('restore-on-fail')) {
+      restoreDatabase(conn(ds), backupFile);
+      console.error(`Restored pre-migration backup after failure: ${backupFile}`);
+    }
+    console.error(`Migration up failed; actionable diagnostics: ${message}`);
     throw e;
   }
 
   const v = await validateSchema(ds);
   if (!v.ok) {
     console.error('✖ Validation failed', v);
+    for (const [name, attempt] of attempts) {
+      await tracker.finish(attempt.id, 'failed', Date.now() - attempt.startedAt, 'Post-migration validation failed');
+    }
+    if (backupFile && flag('restore-on-fail')) {
+      restoreDatabase(conn(ds), backupFile);
+      console.error(`Restored pre-migration backup after validation failure: ${backupFile}`);
+    }
     throw new Error('Post-migration validation failed');
+  }
+  for (const [name, attempt] of attempts) {
+    await tracker.finish(attempt.id, 'success', Date.now() - attempt.startedAt);
+    console.log(`✔ ${name} (${Date.now() - attempt.startedAt}ms)`);
   }
   console.log('✔ Post-migration validation passed');
   document(pending, diffSchemas(before, await snapshotSchema(ds)));
@@ -165,10 +171,23 @@ async function down(ds: DataSource, tracker: MigrationTracker) {
     const t0 = Date.now();
     try {
       await ds.undoLastMigration({ transaction: 'each' });
+      const remaining = await ds.query(
+        `SELECT 1 FROM migrations WHERE name = $1 LIMIT 1`,
+        [last.name],
+      );
+      if (remaining.length) {
+        throw new Error(`Rollback of ${last.name} remained marked as executed`);
+      }
       await tracker.finish(id, 'success', Date.now() - t0);
       console.log(`✔ Reverted ${last.name}`);
     } catch (e: any) {
-      await tracker.finish(id, 'failed', Date.now() - t0, e.message);
+      const message = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+      await tracker.finish(id, 'failed', Date.now() - t0, message);
+      console.error(`Rollback of ${last.name} failed: ${message}`);
+      if (backupFile && flag('restore-on-fail')) {
+        restoreDatabase(conn(ds), backupFile);
+        console.error(`Restored pre-migration backup after rollback failure: ${backupFile}`);
+      }
       throw e;
     }
   }

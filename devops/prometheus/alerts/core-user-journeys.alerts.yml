@@ -1,0 +1,32 @@
+groups:
+  - name: agri_fi_core_journey_slo
+    interval: 30s
+    rules:
+      - alert: CoreJourneyFastBurn
+        expr: |
+          (
+            sum by (environment, journey) (rate(http_request_errors_total{journey=~"signup|investment|payout|document_upload"}[5m]))
+            /
+            sum by (environment, journey) (rate(http_requests_total{journey=~"signup|investment|payout|document_upload"}[5m]))
+          ) > 0.001
+        for: 10m
+        labels:
+          severity: critical
+          team: backend
+          pagerduty: "true"
+        annotations:
+          summary: "Core journey {{ $labels.journey }} is fast-burning error budget in {{ $labels.environment }}"
+
+      - alert: CoreJourneySlowBurn
+        expr: |
+          (
+            sum by (environment, journey) (rate(http_request_errors_total{journey=~"signup|investment|payout|document_upload"}[30m]))
+            /
+            sum by (environment, journey) (rate(http_requests_total{journey=~"signup|investment|payout|document_upload"}[30m]))
+          ) > 0.005
+        for: 30m
+        labels:
+          severity: warning
+          team: backend
+        annotations:
+          summary: "Core journey {{ $labels.journey }} is slow-burning error budget in {{ $labels.environment }}"

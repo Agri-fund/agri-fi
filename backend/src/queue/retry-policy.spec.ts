@@ -3,7 +3,13 @@ import {
   calculateBackoffWithJitter,
   getDeliveryAttempt,
   isTransientQueueError,
+  computeQueueRetrySchedule,
+  resolveQueueRetryConfig,
+  DEFAULT_QUEUE_MAX_RETRIES,
+  DEFAULT_MAX_DELAY_MS,
+  DEFAULT_JITTER_RATIO,
 } from './retry-policy';
+import { QueueAnalyticsService } from './queue-analytics.service';
 
 describe('RetryPolicy - Exponential Backoff with Jitter', () => {
   describe('getExponentialBackoffDelayMs', () => {
@@ -111,6 +117,119 @@ describe('RetryPolicy - Exponential Backoff with Jitter', () => {
       expect(isTransientQueueError(new Error('Fatal syntax error'))).toBe(
         false,
       );
+    });
+  });
+
+  describe('computeQueueRetrySchedule & bounded jitter (#1495)', () => {
+    it('resolves configurable maxAttempts, baseDelayMs, maxDelayMs, and jitterRatio', () => {
+      const configMap: Record<string, string> = {
+        QUEUE_MAX_RETRIES: '5',
+        QUEUE_RETRY_BASE_DELAY_MS: '500',
+        QUEUE_RETRY_MAX_DELAY_MS: '8000',
+        QUEUE_RETRY_JITTER_RATIO: '0.3',
+      };
+      const resolved = resolveQueueRetryConfig({
+        get: <T = unknown>(key: string) => configMap[key] as unknown as T,
+      });
+
+      expect(resolved).toEqual({
+        maxAttempts: 5,
+        baseDelayMs: 500,
+        maxDelayMs: 8000,
+        factor: 2,
+        jitterRatio: 0.3,
+      });
+    });
+
+    it('falls back to documented defaults when config values are missing or invalid', () => {
+      const resolved = resolveQueueRetryConfig({
+        get: () => undefined as never,
+      });
+
+      expect(resolved.maxAttempts).toBe(DEFAULT_QUEUE_MAX_RETRIES);
+      expect(resolved.maxDelayMs).toBe(DEFAULT_MAX_DELAY_MS);
+      expect(resolved.jitterRatio).toBe(DEFAULT_JITTER_RATIO);
+    });
+
+    it('keeps randomized retry delays strictly within documented jitter bounds and <= maxDelayMs', () => {
+      const config = {
+        maxAttempts: 6,
+        baseDelayMs: 1000,
+        maxDelayMs: 5000,
+        factor: 2,
+        jitterRatio: 0.25,
+      };
+
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        for (let i = 0; i < 50; i++) {
+          const schedule = computeQueueRetrySchedule(attempt, config);
+          expect(schedule.exhausted).toBe(false);
+          expect(schedule.transitionToDlq).toBe(false);
+          expect(schedule.delayMs).toBeGreaterThanOrEqual(schedule.minDelayMs);
+          expect(schedule.delayMs).toBeLessThanOrEqual(
+            schedule.maxBoundedDelayMs,
+          );
+          expect(schedule.delayMs).toBeLessThanOrEqual(config.maxDelayMs);
+        }
+      }
+    });
+
+    it('hits exact lower and upper bounds at randomFn=0 and randomFn=1', () => {
+      const config = {
+        maxAttempts: 4,
+        baseDelayMs: 1000,
+        maxDelayMs: 3000,
+        factor: 2,
+        jitterRatio: 0.2,
+      };
+
+      const low = computeQueueRetrySchedule(2, config, () => 0);
+      const high = computeQueueRetrySchedule(2, config, () => 1);
+      expect(low.cappedDelayMs).toBe(2000);
+      expect(low.delayMs).toBe(1600); // 2000 * (1 - 0.2)
+      expect(high.delayMs).toBe(2400); // 2000 * (1 + 0.2)
+
+      // Attempt 3 caps at 3000ms, so upper bound must not exceed maxDelayMs=3000
+      const cappedHigh = computeQueueRetrySchedule(3, config, () => 1);
+      expect(cappedHigh.cappedDelayMs).toBe(3000);
+      expect(cappedHigh.maxBoundedDelayMs).toBe(3000);
+      expect(cappedHigh.delayMs).toBe(3000);
+    });
+
+    it('marks final attempt as exhausted and transitions to DLQ with 0 retry delay', () => {
+      const config = { maxAttempts: 3, baseDelayMs: 1000, maxDelayMs: 10_000 };
+
+      const attempt2 = computeQueueRetrySchedule(2, config, () => 0.5);
+      expect(attempt2.exhausted).toBe(false);
+      expect(attempt2.transitionToDlq).toBe(false);
+      expect(attempt2.remainingAttempts).toBe(1);
+      expect(attempt2.delayMs).toBeGreaterThan(0);
+
+      const attempt3 = computeQueueRetrySchedule(3, config, () => 0.5);
+      expect(attempt3.exhausted).toBe(true);
+      expect(attempt3.transitionToDlq).toBe(true);
+      expect(attempt3.remainingAttempts).toBe(0);
+      expect(attempt3.delayMs).toBe(0);
+    });
+
+    it('records retry delay and DLQ transition metrics in QueueAnalyticsService', () => {
+      const analytics = new QueueAnalyticsService(
+        {} as any,
+        { get: (_k: string, d?: unknown) => d } as any,
+      );
+
+      analytics.record('deal.publish', 'retried', undefined, 1200);
+      analytics.record('deal.publish', 'retried', undefined, 2400);
+      analytics.record('deal.publish', 'dead_lettered');
+
+      const snapshot = analytics.getSnapshot();
+      expect(snapshot.retryMetrics).toEqual({
+        totalRetries: 2,
+        totalDeadLettered: 1,
+        avgRetryDelayMs: 1800,
+        maxObservedDelayMs: 2400,
+        lastRetryDelayMs: 2400,
+      });
     });
   });
 });

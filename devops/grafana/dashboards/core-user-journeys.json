@@ -1,0 +1,56 @@
+{
+  "title": "Agri-Fi Core User Journeys",
+  "uid": "agri-fi-core-journeys",
+  "schemaVersion": 39,
+  "version": 1,
+  "templating": {
+    "list": [
+      {
+        "name": "environment",
+        "type": "custom",
+        "query": "development,staging,production",
+        "current": { "text": "production", "value": "production" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Availability by Journey",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "100 * (1 - sum by (journey) (rate(http_request_errors_total{environment=\"$environment\",journey=~\"signup|investment|payout|document_upload\"}[5m])) / sum by (journey) (rate(http_requests_total{environment=\"$environment\",journey=~\"signup|investment|payout|document_upload\"}[5m])))",
+          "legendFormat": "{{journey}} availability"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent" } }
+    },
+    {
+      "id": 2,
+      "title": "p95 Latency by Journey",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, journey) (rate(http_request_duration_seconds_bucket{environment=\"$environment\",journey=~\"signup|investment|payout|document_upload\"}[5m])))",
+          "legendFormat": "{{journey}} p95"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 3,
+      "title": "Error-Budget Burn",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "(sum by (journey) (rate(http_request_errors_total{environment=\"$environment\",journey=~\"signup|investment|payout|document_upload\"}[1h])) / sum by (journey) (rate(http_requests_total{environment=\"$environment\",journey=~\"signup|investment|payout|document_upload\"}[1h]))) / 0.001",
+          "legendFormat": "{{journey}} 1h burn"
+        }
+      ]
+    }
+  ]
+}

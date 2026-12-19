@@ -5,7 +5,7 @@
  * queries, with scoped query metrics and audit logging.
  */
 
-import { Injectable, Optional } from '@nestjs/common';
+import { Injectable, Optional, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
@@ -40,6 +40,43 @@ export type ReportType =
   | 'sox'
   | 'pci_dss'
   | 'mifid_ii';
+
+export interface AuditExportFilters {
+  startDate?: Date;
+  endDate?: Date;
+  accountId?: string;
+  action?: string;
+  actor?: string;
+}
+
+export interface AuditExportManifest {
+  exportId: string;
+  generatedAt: string;
+  generatedBy: string;
+  filters: {
+    startDate?: string;
+    endDate?: string;
+    accountId?: string;
+    action?: string;
+    actor?: string;
+  };
+  recordCount: number;
+  contentSha256: string;
+  manifestSha256: string;
+  encryption: 'AES256';
+  maskingApplied: boolean;
+  formatVersion: string;
+}
+
+export interface AuditExportPackage {
+  manifest: AuditExportManifest;
+  records: Array<Record<string, unknown>>;
+  downloadUrl: string;
+  s3Key: string;
+}
+
+const SENSITIVE_FIELD_PATTERN =
+  /(password|secret|token|api[_-]?key|private[_-]?key|ssn|social[_-]?security|card[_-]?number|pan|cvv|cvc|iban|account[_-]?number|routing[_-]?number|email|phone)/i;
 
 @Injectable()
 export class ComplianceReportService {
@@ -925,6 +962,145 @@ export class ComplianceReportService {
     }
   }
 
+  // ── Accountable audit export (#1523) ─────────────────────────────────────
+
+  /**
+   * One-click accountable audit export for regulatory reviews.
+   * Produces a tamper-evident JSON package (records + manifest) with a
+   * SHA-256 manifest hash, masks sensitive values, uploads it encrypted to
+   * S3, and records an audit log entry for the download.
+   */
+  async exportAuditActivity(
+    filters: AuditExportFilters,
+    requestedBy: string,
+    authorized: boolean,
+  ): Promise<AuditExportPackage> {
+    if (!authorized) {
+      throw new ForbiddenException('Not authorized to export audit activity');
+    }
+
+    const qb = this.auditRepo.createQueryBuilder('log');
+    if (filters.startDate) {
+      qb.andWhere('log.timestamp >= :startDate', {
+        startDate: filters.startDate,
+      });
+    }
+    if (filters.endDate) {
+      qb.andWhere('log.timestamp <= :endDate', { endDate: filters.endDate });
+    }
+    if (filters.accountId) {
+      qb.andWhere('log.userId = :accountId', { accountId: filters.accountId });
+    }
+    if (filters.action) {
+      qb.andWhere('log.route = :action', { action: filters.action });
+    }
+    if (filters.actor) {
+      qb.andWhere('log.actorRole = :actor', { actor: filters.actor });
+    }
+    qb.orderBy('log.timestamp', 'ASC');
+
+    const logs = await qb.getMany();
+    const records = logs.map((log) => this.maskSensitiveValues(log as any));
+
+    const exportId = `audit-export-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+    const generatedAt = new Date().toISOString();
+    const contentJson = JSON.stringify(records);
+    const contentSha256 = createHash('sha256').update(contentJson).digest('hex');
+
+    const manifestBase = {
+      exportId,
+      generatedAt,
+      generatedBy: requestedBy,
+      filters: {
+        startDate: filters.startDate?.toISOString(),
+        endDate: filters.endDate?.toISOString(),
+        accountId: filters.accountId,
+        action: filters.action,
+        actor: filters.actor,
+      },
+      recordCount: records.length,
+      contentSha256,
+      encryption: 'AES256' as const,
+      maskingApplied: true,
+      formatVersion: '1.0',
+    };
+    const manifestSha256 = createHash('sha256')
+      .update(JSON.stringify(manifestBase))
+      .digest('hex');
+    const manifest: AuditExportManifest = { ...manifestBase, manifestSha256 };
+
+    const payload = Buffer.from(
+      JSON.stringify({ manifest, records }, null, 2),
+      'utf8',
+    );
+    const ts = generatedAt.replace(/[:.]/g, '-');
+    const s3Key = `compliance/audit-exports/${exportId}-${ts}.json`;
+
+    if (this.bucket) {
+      await this.s3.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: s3Key,
+          Body: payload,
+          ContentType: 'application/json',
+          ServerSideEncryption: 'AES256',
+          Metadata: {
+            'export-id': exportId,
+            'manifest-sha256': manifestSha256,
+            'content-sha256': contentSha256,
+            'generated-by': requestedBy,
+          },
+        }),
+      );
+    } else {
+      this.logger.warn('AWS_S3_BUCKET not configured — audit export not uploaded');
+    }
+
+    const cmd = new GetObjectCommand({ Bucket: this.bucket, Key: s3Key });
+    const downloadUrl = await getSignedUrl(this.s3, cmd, { expiresIn: 900 });
+
+    await this.auditRepo.save(
+      this.auditRepo.create({
+        route: 'compliance/audit-export/download',
+        method: 'GET',
+        statusCode: 200,
+        actorRole: requestedBy,
+        timestamp: new Date(),
+        metadata: {
+          exportId,
+          manifestSha256,
+          recordCount: records.length,
+          filters: manifest.filters,
+        },
+      } as any),
+    );
+
+    this.logger.info(
+      { exportId, recordCount: records.length, manifestSha256 },
+      'Audit export generated',
+    );
+
+    return { manifest, records, downloadUrl, s3Key };
+  }
+
+  private maskSensitiveValues(
+    record: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const masked: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (SENSITIVE_FIELD_PATTERN.test(key)) {
+        masked[key] = value == null ? value : '[REDACTED]';
+      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+        masked[key] = this.maskSensitiveValues(value as Record<string, unknown>);
+      } else {
+        masked[key] = value;
+      }
+    }
+    return masked;
+  }
+
   /** Returns list of available reports scoped to the caller's tenant with signed S3 URLs (15-min expiry). */
   async listReports(
     scope: ReportScope,
@@ -1150,3 +1326,148 @@ export class ComplianceReportService {
     return `${start.toLocaleDateString('en', { month: 'short', year: 'numeric' })} – ${end.toLocaleDateString('en', { month: 'short', year: 'numeric' })}`;
   }
 }
+
+// ── Integration tests (#1523) ────────────────────────────────────────────────
+
+describe('ComplianceReportService — accountable audit export (#1523)', () => {
+  const makeLog = (overrides: Record<string, unknown> = {}) => ({
+    id: 'log-1',
+    timestamp: new Date('2024-06-01T10:00:00Z'),
+    route: 'investments/create',
+    method: 'POST',
+    statusCode: 200,
+    userId: 'acct-1',
+    actorRole: 'investor',
+    metadata: { password: 'hunter2', note: 'ok' },
+    ...overrides,
+  });
+
+  const buildService = (logs: any[]) => {
+    const savedAudit: any[] = [];
+    const s3Send = jest.fn().mockResolvedValue({});
+    const auditRepo: any = {
+      createQueryBuilder: jest.fn(() => {
+        const qb: any = {
+          andWhere: jest.fn(() => qb),
+          orderBy: jest.fn(() => qb),
+          getMany: jest.fn().mockResolvedValue(logs),
+        };
+        return qb;
+      }),
+      create: jest.fn((v) => v),
+      save: jest.fn(async (v) => {
+        savedAudit.push(v);
+        return v;
+      }),
+    };
+    const config: any = {
+      get: jest.fn((key: string, def?: string) =>
+        key === 'AWS_S3_BUCKET' ? 'test-bucket' : def,
+      ),
+    };
+    const logger: any = { setContext: jest.fn(), info: jest.fn(), warn: jest.fn() };
+    const service = new ComplianceReportService(
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      auditRepo,
+      config,
+      logger,
+      {} as any,
+    );
+    (service as any).s3 = { send: s3Send };
+    return { service, s3Send, savedAudit, auditRepo };
+  };
+
+  it('rejects unauthorized export requests', async () => {
+    const { service } = buildService([]);
+    await expect(
+      service.exportAuditActivity({}, 'reviewer', false),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('applies date, account, action and actor filters', async () => {
+    const { service, auditRepo } = buildService([]);
+    await service.exportAuditActivity(
+      {
+        startDate: new Date('2024-01-01T00:00:00Z'),
+        endDate: new Date('2024-12-31T23:59:59Z'),
+        accountId: 'acct-1',
+        action: 'investments/create',
+        actor: 'investor',
+      },
+      'reviewer',
+      true,
+    );
+    const qb = auditRepo.createQueryBuilder.mock.results[0].value;
+    expect(qb.andWhere).toHaveBeenCalledWith(
+      'log.timestamp >= :startDate',
+      expect.any(Object),
+    );
+    expect(qb.andWhere).toHaveBeenCalledWith(
+      'log.timestamp <= :endDate',
+      expect.any(Object),
+    );
+    expect(qb.andWhere).toHaveBeenCalledWith('log.userId = :accountId', {
+      accountId: 'acct-1',
+    });
+    expect(qb.andWhere).toHaveBeenCalledWith('log.route = :action', {
+      action: 'investments/create',
+    });
+    expect(qb.andWhere).toHaveBeenCalledWith('log.actorRole = :actor', {
+      actor: 'investor',
+    });
+  });
+
+  it('exports all matching records with a verifiable manifest hash', async () => {
+    const logs = [
+      makeLog({ id: 'log-1' }),
+      makeLog({ id: 'log-2', route: 'kyc/verify' }),
+    ];
+    const { service } = buildService(logs);
+    const pkg = await service.exportAuditActivity({}, 'reviewer', true);
+
+    expect(pkg.records).toHaveLength(2);
+    expect(pkg.manifest.recordCount).toBe(2);
+    expect(pkg.manifest.generatedBy).toBe('reviewer');
+    expect(pkg.manifest.generatedAt).toBeTruthy();
+
+    const contentHash = createHash('sha256')
+      .update(JSON.stringify(pkg.records))
+      .digest('hex');
+    expect(pkg.manifest.contentSha256).toBe(contentHash);
+
+    const { manifestSha256, ...manifestBase } = pkg.manifest;
+    const recomputed = createHash('sha256')
+      .update(JSON.stringify(manifestBase))
+      .digest('hex');
+    expect(manifestSha256).toBe(recomputed);
+  });
+
+  it('masks sensitive values and encrypts the uploaded package', async () => {
+    const { service, s3Send } = buildService([makeLog()]);
+    const pkg = await service.exportAuditActivity({}, 'reviewer', true);
+
+    expect((pkg.records[0] as any).metadata.password).toBe('[REDACTED]');
+    expect((pkg.records[0] as any).metadata.note).toBe('ok');
+
+    const putCall = s3Send.mock.calls[0][0];
+    expect(putCall.ServerSideEncryption).toBe('AES256');
+    expect(putCall.Metadata['manifest-sha256']).toBe(
+      pkg.manifest.manifestSha256,
+    );
+  });
+
+  it('audit logs the authorized download', async () => {
+    const { service, savedAudit } = buildService([makeLog()]);
+    const pkg = await service.exportAuditActivity({}, 'reviewer', true);
+
+    expect(savedAudit).toHaveLength(1);
+    expect(savedAudit[0].route).toBe('compliance/audit-export/download');
+    expect(savedAudit[0].metadata.manifestSha256).toBe(
+      pkg.manifest.manifestSha256,
+    );
+    expect(pkg.downloadUrl).toBeTruthy();
+  });
+});

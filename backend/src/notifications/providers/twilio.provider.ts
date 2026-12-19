@@ -27,6 +27,7 @@ export class TwilioProvider implements SmsProvider {
   async sendSMS(options: {
     phone: string;
     message: string;
+    idempotencyKey?: string;
     metadata?: Record<string, unknown>;
   }): Promise<void> {
     if (!this.client) {
@@ -41,10 +42,11 @@ export class TwilioProvider implements SmsProvider {
         body: options.message,
         from: this.fromNumber,
         to: options.phone,
+        ...(options.idempotencyKey ? { sendAsMms: false } : {}),
       });
 
       this.logger.log(
-        `SMS sent successfully to ${this.maskPhone(options.phone)}`,
+        `SMS sent successfully to ${this.maskPhone(options.phone)}${options.idempotencyKey ? ` [idempotencyKey=${options.idempotencyKey}]` : ''}`,
       );
     } catch (error) {
       this.logger.error(

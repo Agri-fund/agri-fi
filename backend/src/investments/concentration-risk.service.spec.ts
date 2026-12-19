@@ -3,7 +3,7 @@ import { Investment, InvestmentStatus } from './entities/investment.entity';
 import { TradeDeal } from '../trade-deals/entities/trade-deal.entity';
 
 function makeInvestment(
-  overrides: Partial<Investment> & {
+  overrides: Omit<Partial<Investment>, 'tradeDeal'> & {
     amountUsd: number;
     tradeDeal?: Partial<TradeDeal>;
   },
@@ -162,5 +162,74 @@ describe('ConcentrationRiskService', () => {
 
     expect(result.byCommodity[0].dimension).toBe('unknown');
     expect(result.byRegion[0].dimension).toBe('unknown');
+  });
+
+  it('allows a projected investment that stays within concentration limits', async () => {
+    const investmentRepo = {
+      find: jest.fn().mockResolvedValue([
+        makeInvestment({
+          amountUsd: 2500,
+          tradeDealId: 'deal-1',
+          tradeDeal: { id: 'deal-1', commodity: 'maize', farmLocation: 'Kenya' },
+        }),
+        makeInvestment({
+          amountUsd: 2500,
+          tradeDealId: 'deal-2',
+          tradeDeal: { id: 'deal-2', commodity: 'cocoa', farmLocation: 'Ghana' },
+        }),
+        makeInvestment({
+          amountUsd: 2500,
+          tradeDealId: 'deal-3',
+          tradeDeal: { id: 'deal-3', commodity: 'rice', farmLocation: 'Nigeria' },
+        }),
+        makeInvestment({
+          amountUsd: 2500,
+          tradeDealId: 'deal-4',
+          tradeDeal: { id: 'deal-4', commodity: 'wheat', farmLocation: 'Egypt' },
+        }),
+      ]),
+    };
+    const dealRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: 'deal-5',
+        commodity: 'coffee',
+        farmLocation: 'Ethiopia',
+      }),
+    };
+    const checkService = new ConcentrationRiskService(
+      investmentRepo as any,
+      dealRepo as any,
+    );
+
+    await expect(
+      checkService.checkConcentration('user-1', 'deal-5', 2000),
+    ).resolves.toBe(true);
+  });
+
+  it('rejects a projected investment that breaches concentration limits', async () => {
+    const investmentRepo = {
+      find: jest.fn().mockResolvedValue([
+        makeInvestment({
+          amountUsd: 4000,
+          tradeDealId: 'deal-1',
+          tradeDeal: { id: 'deal-1', commodity: 'maize', farmLocation: 'Kenya' },
+        }),
+      ]),
+    };
+    const dealRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: 'deal-2',
+        commodity: 'maize',
+        farmLocation: 'Uganda',
+      }),
+    };
+    const checkService = new ConcentrationRiskService(
+      investmentRepo as any,
+      dealRepo as any,
+    );
+
+    await expect(
+      checkService.checkConcentration('user-1', 'deal-2', 6000),
+    ).resolves.toBe(false);
   });
 });

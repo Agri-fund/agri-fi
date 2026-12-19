@@ -12,6 +12,7 @@ import { TradeDeal } from '../trade-deals/entities/trade-deal.entity';
 import { Investment, InvestmentStatus } from '../investments/entities/investment.entity';
 import { User } from '../auth/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { NotificationDeduplicationService } from '../notifications/notification-deduplication.service';
 import {
   EmailTemplateService,
   RenderedEmail,
@@ -27,8 +28,10 @@ import {
 } from './queue.service';
 import {
   DEFAULT_QUEUE_MAX_RETRIES,
+  computeQueueRetrySchedule,
   getExponentialBackoffDelayMs,
   getDeliveryAttempt,
+  resolveQueueRetryConfig,
 } from './retry-policy';
 import { DEFAULT_RETRY_POLICY } from '../common/retry-policy';
 import { ESCROW_RELEASE_NOTIFY } from './queue.constants';
@@ -38,6 +41,13 @@ import { ESCROW_ROUTING_KEYS } from '../escrow/escrow-consumer.registry';
 import { QueueAnalyticsService } from './queue-analytics.service';
 import { QueueBackpressureService } from './queue-backpressure.service';
 import { parseHorizonResult } from '../stellar/horizon-result';
+import {
+  RmqGracefulShutdownCoordinator,
+  ShutdownDrainReport,
+  TrackedDeliveryHandle,
+  resolveShutdownDrainTimeoutMs,
+  sleepWithAbort,
+} from './rmq-graceful-shutdown';
 
 /**
  * Canonical ownership of RabbitMQ routing keys (see #959).
@@ -68,13 +78,10 @@ export class QueueProcessor implements OnApplicationShutdown {
     'reconcile.escrow',
   ];
   /**
-   * Tracks all in-flight handler promises so onApplicationShutdown can await
-   * them before the process exits, satisfying #696.
+   * Coordinates consumer cancellation, bounded drain timeout, abort signaling,
+   * and safe requeue handoff for active RabbitMQ deliveries (#696, #1490).
    */
-  private readonly activeJobs = new Set<Promise<void>>();
-
-  /** Set to true once shutdown is signalled — new messages are nacked. */
-  private shuttingDown = false;
+  private readonly shutdownCoordinator: RmqGracefulShutdownCoordinator;
 
   constructor(
     private readonly stellarService: StellarService,
@@ -96,80 +103,108 @@ export class QueueProcessor implements OnApplicationShutdown {
     @Optional() private readonly backpressure?: QueueBackpressureService,
   ) {
     (this.logger as any).setContext(QueueProcessor.name);
+    const drainMs = resolveShutdownDrainTimeoutMs(
+      this.config?.get<string>('WORKER_SHUTDOWN_DRAIN_MS') ??
+        process.env.WORKER_SHUTDOWN_DRAIN_MS,
+    );
+    this.shutdownCoordinator = new RmqGracefulShutdownCoordinator(
+      QueueProcessor.name,
+      drainMs,
+    );
   }
 
-  // ── Shutdown hook (#696) ────────────────────────────────────────────────────
+  // ── Shutdown hook (#696, #1490) ─────────────────────────────────────────────
 
   /**
    * Called by NestJS when the application receives a shutdown signal
-   * (SIGTERM/SIGINT). Stops accepting new messages and waits for all
-   * in-flight handlers to complete before allowing the process to exit.
+   * (SIGTERM/SIGINT). Stops RabbitMQ consumption first, then drains in-flight
+   * deliveries up to WORKER_SHUTDOWN_DRAIN_MS, handing off any remaining
+   * long-running deliveries safely back to the broker.
    */
   async onApplicationShutdown(signal?: string): Promise<void> {
-    this.shuttingDown = true;
+    const report = await this.shutdown(signal);
     this.logger.info(
-      { signal, inflightCount: this.activeJobs.size },
-      'QueueProcessor shutting down — waiting for in-flight jobs to complete',
+      {
+        signal,
+        completedCount: report.completedCount,
+        handedOffCount: report.handedOffCount,
+        cancelledConsumers: report.cancelledConsumers,
+        timedOut: report.timedOut,
+        elapsedMs: report.elapsedMs,
+      },
+      'QueueProcessor shutdown complete',
     );
+  }
 
-    if (this.activeJobs.size > 0) {
-      await Promise.allSettled(Array.from(this.activeJobs));
-    }
-
-    this.logger.info('QueueProcessor shutdown complete — all jobs finished');
+  async shutdown(signal?: string): Promise<ShutdownDrainReport> {
+    return this.shutdownCoordinator.beginShutdown(signal);
   }
 
   /**
-   * Wraps a handler body so it is tracked in activeJobs and graceful-shutdown
-   * aware.  Returns immediately (nacks) if shutting down.
+   * Wraps a handler body so it is tracked by RmqGracefulShutdownCoordinator
+   * with at-most-once ack/nack semantics. Returns immediately (nacks with
+   * requeue=true) if shutting down.
    */
   private track(
-    fn: () => Promise<void>,
+    fn: (safeChannel: any, handle: TrackedDeliveryHandle) => Promise<void>,
     channel: any,
     msg: any,
     pattern: string,
   ): void {
-    if (this.shuttingDown) {
-      // Return the message to the queue safely — it will be reprocessed
-      // by the next healthy replica.
-      this.logger.warn(
-        { event: pattern },
-        `${pattern} received during shutdown — requeueing message`,
-      );
-      channel.nack(msg, false, true);
-      return;
-    }
-
-    const startedAt = Date.now();
-    this.backpressure?.markStart();
-    const job = fn()
-      .then(() => {
-        const durationMs = Date.now() - startedAt;
-        const failed = Boolean((msg as any)?.__queueFailed);
-        this.analytics?.record(pattern, failed ? 'nacked' : 'acked', durationMs);
-        this.backpressure?.record(durationMs, !failed);
-      })
-      .catch((err) => {
-        const durationMs = Date.now() - startedAt;
-        this.analytics?.record(pattern, 'nacked', durationMs);
-        this.backpressure?.record(durationMs, false);
-        this.logger.error(
-          { event: pattern, error: err?.message },
-          `Unhandled error in tracked queue handler ${pattern}`,
-        );
-      })
-      .finally(async () => {
-        this.activeJobs.delete(job);
-        try {
-          await this.backpressure?.maybeApply(channel);
-        } catch (e: any) {
-          this.logger.warn(
-            { event: pattern, error: e?.message },
-            'Failed to apply queue backpressure prefetch adjustment',
+    this.shutdownCoordinator.trackDelivery(
+      channel,
+      msg,
+      pattern,
+      async (handle) => {
+        const safeChannel = {
+          ...channel,
+          ack: (m: any) => {
+            if (m === msg) {
+              handle.ack();
+            } else {
+              channel.ack(m);
+            }
+          },
+          nack: (m: any, allUpTo?: boolean, requeue?: boolean) => {
+            if (m === msg) {
+              handle.nack(Boolean(requeue));
+            } else {
+              channel.nack(m, allUpTo, requeue);
+            }
+          },
+        };
+        await fn(safeChannel, handle);
+      },
+      {
+        onStart: () => {
+          this.backpressure?.markStart();
+        },
+        onSettled: (failed, durationMs) => {
+          this.analytics?.record(
+            pattern,
+            failed ? 'nacked' : 'acked',
+            durationMs,
           );
-        }
-      });
-    this.activeJobs.add(job);
+          this.backpressure?.record(durationMs, !failed);
+        },
+        onError: (err: any) => {
+          this.logger.error(
+            { event: pattern, error: err?.message },
+            `Unhandled error in tracked queue handler ${pattern}`,
+          );
+        },
+        onFinally: async () => {
+          try {
+            await this.backpressure?.maybeApply(channel);
+          } catch (e: any) {
+            this.logger.warn(
+              { event: pattern, error: e?.message },
+              'Failed to apply queue backpressure prefetch adjustment',
+            );
+          }
+        },
+      },
+    );
   }
 
   // ── Internal helpers ─────────────────────────────────────────────────────────
@@ -214,10 +249,10 @@ export class QueueProcessor implements OnApplicationShutdown {
   }
 
   /**
-   * Nack a message that failed processing. Requeues while under
-   * MAX_DELIVERY_ATTEMPTS so the broker's retry/backoff can kick in; once
-   * exhausted, nacks without requeue so RabbitMQ dead-letters it to the
-   * queue's configured DLX (see queue.dlq.constants.ts).
+   * Nack a message that failed processing. Computes bounded-jitter exponential
+   * retry metadata (#1495), records retry/DLQ metrics, and logs retry metadata.
+   * Requeues while under maxAttempts; once exhausted, nacks without requeue so
+   * RabbitMQ dead-letters it to the queue's configured DLX (see queue.dlq.constants.ts).
    */
   private nackWithRetryLimit(
     channel: any,
@@ -226,22 +261,36 @@ export class QueueProcessor implements OnApplicationShutdown {
     context: Record<string, unknown>,
   ): void {
     const attempt = getDeliveryAttempt(msg);
-    const exhausted = attempt >= DEFAULT_QUEUE_MAX_RETRIES;
+    const retryConfig = resolveQueueRetryConfig(this.config);
+    const retry = computeQueueRetrySchedule(attempt, retryConfig);
     (msg as any).__queueFailed = true;
 
     this.logger.warn(
       {
         ...context,
         event: pattern,
-        attempt,
-        maxRetries: DEFAULT_QUEUE_MAX_RETRIES,
+        attempt: retry.attempt,
+        maxRetries: retry.maxAttempts,
+        remainingAttempts: retry.remainingAttempts,
+        retryDelayMs: retry.delayMs,
+        retryJitterMs: retry.jitterMs,
+        retryCappedDelayMs: retry.cappedDelayMs,
+        retryMaxDelayMs: retry.maxDelayMs,
+        retryJitterRatio: retry.jitterRatio,
+        transitionToDlq: retry.transitionToDlq,
       },
-      exhausted
-        ? `${pattern} exhausted ${DEFAULT_QUEUE_MAX_RETRIES} attempts — routing to DLQ`
-        : `${pattern} attempt ${attempt}/${DEFAULT_QUEUE_MAX_RETRIES} failed — requeueing`,
+      retry.exhausted
+        ? `${pattern} exhausted ${retry.maxAttempts} attempts — routing to DLQ`
+        : `${pattern} attempt ${retry.attempt}/${retry.maxAttempts} failed — requeueing (next bounded-jitter delay ${retry.delayMs}ms)`,
     );
 
-    channel.nack(msg, false, !exhausted);
+    if (retry.exhausted) {
+      this.analytics?.record(pattern, 'dead_lettered');
+    } else {
+      this.analytics?.record(pattern, 'retried', undefined, retry.delayMs);
+    }
+
+    channel.nack(msg, false, !retry.exhausted);
   }
 
   // ── Event handlers ──────────────────────────────────────────────────────────
@@ -259,7 +308,8 @@ export class QueueProcessor implements OnApplicationShutdown {
     const originalMsg = context.getMessage();
 
     this.track(
-      () => this.processDealPublish(encrypted, channel, originalMsg),
+      (safeChannel) =>
+        this.processDealPublish(encrypted, safeChannel, originalMsg),
       channel,
       originalMsg,
       'deal.publish',
@@ -378,7 +428,13 @@ export class QueueProcessor implements OnApplicationShutdown {
     const originalMsg = context.getMessage();
 
     this.track(
-      () => this.processInvestmentFund(encrypted, channel, originalMsg),
+      (safeChannel, handle) =>
+        this.processInvestmentFund(
+          encrypted,
+          safeChannel,
+          originalMsg,
+          handle.signal,
+        ),
       channel,
       originalMsg,
       'investment.fund',
@@ -389,6 +445,7 @@ export class QueueProcessor implements OnApplicationShutdown {
     encrypted: string,
     channel: any,
     originalMsg: any,
+    abortSignal?: AbortSignal,
   ): Promise<void> {
     const data = this.unwrap<InvestmentFundPayload>(
       encrypted,
@@ -518,10 +575,30 @@ export class QueueProcessor implements OnApplicationShutdown {
 
         if (horizonResult.classification === 'terminal') break;
 
-        if (attempt < DEFAULT_QUEUE_MAX_RETRIES) {
-          await new Promise((r) =>
-            setTimeout(r, DEFAULT_RETRY_POLICY.nextAttemptMs(attempt)),
+        if (abortSignal?.aborted) {
+          this.logger.warn(
+            { investmentId: data.investmentId, attempt },
+            `investment.fund aborted during shutdown — releasing lease and handing off to broker`,
           );
+          await this.idempotency.releaseLease(idemKey);
+          channel.nack(originalMsg, false, true);
+          return;
+        }
+
+        if (attempt < DEFAULT_QUEUE_MAX_RETRIES) {
+          const completedWait = await sleepWithAbort(
+            DEFAULT_RETRY_POLICY.nextAttemptMs(attempt),
+            abortSignal,
+          );
+          if (!completedWait) {
+            this.logger.warn(
+              { investmentId: data.investmentId, attempt },
+              `investment.fund retry backoff interrupted by shutdown — releasing lease and handing off to broker`,
+            );
+            await this.idempotency.releaseLease(idemKey);
+            channel.nack(originalMsg, false, true);
+            return;
+          }
         }
       }
     }
@@ -552,7 +629,8 @@ export class QueueProcessor implements OnApplicationShutdown {
     const originalMsg = context.getMessage();
 
     this.track(
-      () => this.processDealFunded(encrypted, channel, originalMsg),
+      (safeChannel) =>
+        this.processDealFunded(encrypted, safeChannel, originalMsg),
       channel,
       originalMsg,
       'deal.funded',
@@ -626,7 +704,8 @@ export class QueueProcessor implements OnApplicationShutdown {
     const originalMsg = context.getMessage();
 
     this.track(
-      () => this.processEmailNotification(encrypted, channel, originalMsg),
+      (safeChannel) =>
+        this.processEmailNotification(encrypted, safeChannel, originalMsg),
       channel,
       originalMsg,
       'email.notification',
@@ -648,10 +727,21 @@ export class QueueProcessor implements OnApplicationShutdown {
 
     this.setCorrelationId(data);
 
-    // Derive a stable idempotency key: prefer an explicit messageId on the
-    // payload; fall back to userId+type for notification events.
-    const businessId =
-      data.messageId ?? `${data.userId ?? 'unknown'}-${data.type ?? 'unknown'}`;
+    // Derive a stable, retry-invariant deduplication key (#1496) so duplicate
+    // queue deliveries, retries, and replays cannot trigger duplicate emails.
+    const stableEntityId =
+      data.messageId ??
+      data.dealId ??
+      data.investmentId ??
+      data.submissionId ??
+      data.userId ??
+      'unknown';
+    const businessId = NotificationDeduplicationService.buildDeduplicationKey({
+      channel: 'email',
+      recipient: data.email ?? data.userId ?? 'unknown',
+      eventType: data.type ?? 'unknown',
+      entityId: String(stableEntityId),
+    });
     const idemKey = IdempotencyService.buildKey(
       'email.notification',
       businessId,
@@ -667,7 +757,7 @@ export class QueueProcessor implements OnApplicationShutdown {
     }
 
     this.logger.info(
-      { type: data.type },
+      { type: data.type, deduplicationKey: businessId },
       `Processing email.notification of type ${data.type}`,
     );
 
@@ -687,6 +777,13 @@ export class QueueProcessor implements OnApplicationShutdown {
       }
 
       if (emailAddress) {
+        const emailDedupKey =
+          NotificationDeduplicationService.buildDeduplicationKey({
+            channel: 'email',
+            recipient: emailAddress,
+            eventType: data.type ?? 'unknown',
+            entityId: String(stableEntityId),
+          });
         const templateName = EMAIL_TYPE_TO_TEMPLATE[data.type];
         if (templateName) {
           const rendered = this.renderLocalized(templateName, data, user);
@@ -695,6 +792,11 @@ export class QueueProcessor implements OnApplicationShutdown {
             rendered.subject,
             rendered.text,
             rendered.html,
+            {
+              deduplicationKey: emailDedupKey,
+              eventType: data.type,
+              entityId: String(stableEntityId),
+            },
           );
         } else {
           const { subject, text, html } = this.buildLegacyNotification(data);
@@ -704,6 +806,11 @@ export class QueueProcessor implements OnApplicationShutdown {
               subject,
               text,
               html,
+              {
+                deduplicationKey: emailDedupKey,
+                eventType: data.type,
+                entityId: String(stableEntityId),
+              },
             );
           }
         }
@@ -873,7 +980,8 @@ export class QueueProcessor implements OnApplicationShutdown {
     const originalMsg = context.getMessage();
 
     this.track(
-      () => this.processDealCleanup(encrypted, channel, originalMsg),
+      (safeChannel) =>
+        this.processDealCleanup(encrypted, safeChannel, originalMsg),
       channel,
       originalMsg,
       'deal.cleanup',
@@ -1161,7 +1269,8 @@ export class QueueProcessor implements OnApplicationShutdown {
     const originalMsg = context.getMessage();
 
     this.track(
-      () => this.processReconcileEscrow(encrypted, channel, originalMsg),
+      (safeChannel) =>
+        this.processReconcileEscrow(encrypted, safeChannel, originalMsg),
       channel,
       originalMsg,
       'reconcile.escrow',

@@ -191,6 +191,48 @@ export class RegulatoryRuleEngineController {
     return this.ruleEngineService.evaluateFacts(body.facts, body.context);
   }
 
+  @Get('decisions/:decisionId')
+  @UseGuards(AuthGuard('jwt'), RolesGuard)
+  @Roles('admin', 'compliance_officer')
+  @ApiBearerAuth('jwt')
+  @ApiOperation({
+    summary:
+      'Get a recorded automated decision with its policy version and linked policy document',
+  })
+  @ApiParam({ name: 'decisionId', description: 'Decision record UUID' })
+  async getDecisionRecord(@Param('decisionId') decisionId: string) {
+    return this.ruleEngineService.getDecisionRecord(decisionId);
+  }
+
+  @Get('decisions/:decisionId/policy-document')
+  @UseGuards(AuthGuard('jwt'), RolesGuard)
+  @Roles('admin', 'compliance_officer')
+  @ApiBearerAuth('jwt')
+  @ApiOperation({
+    summary: 'Link a recorded decision to the policy document version applied',
+  })
+  @ApiParam({ name: 'decisionId', description: 'Decision record UUID' })
+  async getDecisionPolicyDocument(@Param('decisionId') decisionId: string) {
+    return this.ruleEngineService.getDecisionPolicyDocument(decisionId);
+  }
+
+  @Post('decisions/:decisionId/replay')
+  @UseGuards(AuthGuard('jwt'), RolesGuard)
+  @Roles('admin', 'compliance_officer')
+  @HttpCode(200)
+  @ApiBearerAuth('jwt')
+  @ApiOperation({
+    summary:
+      'Deterministically replay a recorded decision using its pinned policy version',
+  })
+  @ApiParam({ name: 'decisionId', description: 'Decision record UUID' })
+  async replayDecision(
+    @Param('decisionId') decisionId: string,
+    @Request() req: AuthRequest,
+  ) {
+    return this.ruleEngineService.replayDecision(decisionId, req.user.id);
+  }
+
   @Get('metrics/monitoring')
   @UseGuards(AuthGuard('jwt'), RolesGuard)
   @Roles('admin', 'compliance_officer')

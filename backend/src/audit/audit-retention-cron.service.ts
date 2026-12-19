@@ -24,4 +24,24 @@ export class AuditRetentionCronService {
       );
     }
   }
+
+  @Cron('0 3 * * *', { timeZone: 'UTC' })
+  async runNearExpiryReviewWarnings(): Promise<void> {
+    try {
+      const warnings = await this.retentionService.triggerNearExpiryReviewWarnings();
+      if (warnings && warnings.length > 0) {
+        this.logger.warn(
+          `Near-expiry administrative review warnings issued: ${JSON.stringify(warnings)}`,
+        );
+      } else {
+        this.logger.log('Near-expiry administrative review check completed: no warnings issued');
+      }
+    } catch (error) {
+      const err = error as Error;
+      this.logger.error(
+        `Near-expiry administrative review warnings failed: ${err.message}`,
+        err.stack,
+      );
+    }
+  }
 }

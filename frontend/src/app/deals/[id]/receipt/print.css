@@ -429,4 +429,128 @@
   a[href]::after {
     content: none;
   }
+
+  /* Hide navigation, buttons and interactive controls */
+  nav,
+  header nav,
+  footer nav,
+  .navbar,
+  .sidebar,
+  .app-nav,
+  button,
+  input,
+  select,
+  textarea,
+  [role='button'],
+  [role='navigation'],
+  [data-print='hide'],
+  .interactive-control {
+    display: none !important;
+  }
+
+  /* Keep totals and signature blocks intact across pages */
+  .receipt-totals,
+  .receipt-table tfoot,
+  .receipt-table tfoot tr,
+  .receipt-signature,
+  .signature-block,
+  .receipt-footer {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+
+  /* Keep section headings with their content */
+  .receipt-section-title,
+  .receipt-title {
+    page-break-after: avoid;
+    break-after: avoid;
+  }
+
+  /* QR codes and reference identifiers stay readable and unclipped */
+  .receipt-qr,
+  .qr-code,
+  .qr-code img,
+  .qr-code svg {
+    display: block;
+    width: 32mm;
+    height: 32mm;
+    max-width: 100%;
+    overflow: visible;
+    page-break-inside: avoid;
+    break-inside: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .receipt-reference,
+  .receipt-field-value.mono,
+  .receipt-table td.mono,
+  .milestone-tx {
+    font-size: 9pt !important;
+    line-height: 1.35;
+    word-break: break-all;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    overflow: visible;
+  }
+
+  /* Prevent horizontal clipping of tables and grids */
+  .receipt-table,
+  .receipt-grid {
+    width: 100%;
+    max-width: 100%;
+    table-layout: fixed;
+  }
+
+  .receipt-table td,
+  .receipt-table th {
+    overflow-wrap: anywhere;
+  }
+
+  .receipt-document,
+  .receipt-section {
+    overflow: visible;
+  }
+}
+
+/* ── Landscape page setup ─────────────────────────────────────────────────── */
+
+@media print and (orientation: landscape) {
+  @page {
+    size: A4 landscape;
+    margin: 10mm 12mm;
+  }
+
+  .receipt-wrapper {
+    max-width: 100%;
+  }
+
+  .receipt-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  .receipt-grid-wide {
+    grid-column: span 3;
+  }
+
+  .receipt-qr,
+  .qr-code,
+  .qr-code img,
+  .qr-code svg {
+    width: 28mm;
+    height: 28mm;
+  }
+}
+
+/* ── Portrait page setup ──────────────────────────────────────────────────── */
+
+@media print and (orientation: portrait) {
+  @page {
+    size: A4 portrait;
+    margin: 12mm 14mm;
+  }
+
+  .receipt-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
 }

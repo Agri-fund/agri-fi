@@ -18,6 +18,7 @@ import {
 import { SmsProvider, SMS_PROVIDER_TOKEN } from './providers/sms.provider';
 import { SmsRateLimiterService } from './sms-rate-limiter.service';
 import { NotificationPreferencesService } from './notification-preferences.service';
+import { NotificationDeduplicationService } from './notification-deduplication.service';
 
 @Injectable()
 export class NotificationsService {
@@ -39,6 +40,8 @@ export class NotificationsService {
     private readonly smsRateLimiter?: SmsRateLimiterService,
     @Optional()
     private readonly notificationPreferencesService?: NotificationPreferencesService,
+    @Optional()
+    private readonly deduplicationService?: NotificationDeduplicationService,
   ) {
     (this.logger as any).setContext(NotificationsService.name);
 
@@ -254,43 +257,79 @@ export class NotificationsService {
     subject: string,
     text: string,
     html?: string,
-    options?: { replyTo?: string; headers?: Record<string, string> },
+    options?: {
+      replyTo?: string;
+      headers?: Record<string, string>;
+      deduplicationKey?: string;
+      eventType?: string;
+      entityId?: string;
+    },
   ): Promise<void> {
-    if (!this.isEnabled || !this.transporter) {
-      this.logger.info(
-        { to: this.redactEmail(to), subject, text },
-        `[Test Mode] Simulated sending email: ${subject}`,
+    const executeSend = async (idempotencyKey?: string): Promise<void> => {
+      if (!this.isEnabled || !this.transporter) {
+        this.logger.info(
+          { to: this.redactEmail(to), subject, text, idempotencyKey },
+          `[Test Mode] Simulated sending email: ${subject}`,
+        );
+        return;
+      }
+
+      try {
+        const from = this.configService.get<string>(
+          'EMAIL_FROM',
+          'noreply@agric-onchain.com',
+        );
+        const mergedHeaders: Record<string, string> = {
+          ...(options?.headers ?? {}),
+          ...(idempotencyKey
+            ? {
+                'X-Idempotency-Key': idempotencyKey,
+                'Message-ID': `<${idempotencyKey.replace(/[^a-zA-Z0-9._-]/g, '-')}@agri-fi.local>`,
+              }
+            : {}),
+        };
+        await this.transporter.sendMail({
+          from,
+          to,
+          subject,
+          text,
+          html,
+          ...(options?.replyTo ? { replyTo: options.replyTo } : {}),
+          ...(Object.keys(mergedHeaders).length > 0
+            ? { headers: mergedHeaders }
+            : {}),
+        });
+        this.logger.info(
+          { to: this.redactEmail(to), subject, idempotencyKey },
+          `Successfully sent email to ${this.redactEmail(to)}`,
+        );
+      } catch (error: any) {
+        const redactedTo = this.redactEmail(to);
+        const sanitisedError = this.sanitiseErrorMessage(error.message);
+        this.logger.error(
+          { to: redactedTo, subject, idempotencyKey, error: sanitisedError },
+          `Failed to send email to ${redactedTo}: ${sanitisedError}`,
+        );
+        throw error;
+      }
+    };
+
+    if (this.deduplicationService && options?.deduplicationKey) {
+      await this.deduplicationService.executeWithDeduplication(
+        {
+          deduplicationKey: options.deduplicationKey,
+          channel: 'email',
+          recipient: to,
+          eventType: options.eventType ?? 'email',
+          entityId: options.entityId,
+          content: subject,
+        },
+        (idempotencyKey) => executeSend(idempotencyKey),
       );
       return;
     }
 
-    try {
-      const from = this.configService.get<string>(
-        'EMAIL_FROM',
-        'noreply@agric-onchain.com',
-      );
-      await this.transporter.sendMail({
-        from,
-        to,
-        subject,
-        text,
-        html,
-        ...(options?.replyTo ? { replyTo: options.replyTo } : {}),
-        ...(options?.headers ? { headers: options.headers } : {}),
-      });
-      this.logger.info(
-        { to: this.redactEmail(to), subject },
-        `Successfully sent email to ${this.redactEmail(to)}`,
-      );
-    } catch (error: any) {
-      const redactedTo = this.redactEmail(to);
-      const sanitisedError = this.sanitiseErrorMessage(error.message);
-      this.logger.error(
-        { to: redactedTo, subject, error: sanitisedError },
-        `Failed to send email to ${redactedTo}: ${sanitisedError}`,
-      );
-      throw error;
-    }
+    await executeSend(options?.deduplicationKey);
   }
 
   private redactEmail(email: string): string {
@@ -358,26 +397,53 @@ export class NotificationsService {
       return;
     }
 
-    try {
-      await this.smsProvider.sendSMS({
-        phone,
-        message,
-        metadata,
-      });
+    const deduplicationKey =
+      typeof metadata?.deduplicationKey === 'string'
+        ? metadata.deduplicationKey
+        : undefined;
 
-      this.logger.info(
-        { phone: this.maskPhone(phone), userId },
-        `Successfully sent SMS to ${this.maskPhone(phone)}`,
+    const executeSms = async (idempotencyKey?: string): Promise<void> => {
+      try {
+        await this.smsProvider!.sendSMS({
+          phone,
+          message,
+          idempotencyKey,
+          metadata: idempotencyKey
+            ? { ...(metadata ?? {}), idempotencyKey }
+            : metadata,
+        });
+
+        this.logger.info(
+          { phone: this.maskPhone(phone), userId, idempotencyKey },
+          `Successfully sent SMS to ${this.maskPhone(phone)}`,
+        );
+      } catch (error: any) {
+        const maskedPhone = this.maskPhone(phone);
+        const sanitisedError = this.sanitiseErrorMessage(error.message);
+        this.logger.error(
+          { phone: maskedPhone, userId, idempotencyKey, error: sanitisedError },
+          `Failed to send SMS to ${maskedPhone}: ${sanitisedError}`,
+        );
+        throw error;
+      }
+    };
+
+    if (this.deduplicationService && deduplicationKey) {
+      await this.deduplicationService.executeWithDeduplication(
+        {
+          deduplicationKey,
+          channel: 'sms',
+          recipient: phone,
+          eventType: notificationType ?? 'sms',
+          entityId: userId,
+          content: message,
+        },
+        (idempotencyKey) => executeSms(idempotencyKey),
       );
-    } catch (error: any) {
-      const maskedPhone = this.maskPhone(phone);
-      const sanitisedError = this.sanitiseErrorMessage(error.message);
-      this.logger.error(
-        { phone: maskedPhone, userId, error: sanitisedError },
-        `Failed to send SMS to ${maskedPhone}: ${sanitisedError}`,
-      );
-      throw error;
+      return;
     }
+
+    await executeSms(deduplicationKey);
   }
 
   private maskPhone(phone: string): string {

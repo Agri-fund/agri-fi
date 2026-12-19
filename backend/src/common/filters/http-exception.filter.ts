@@ -11,6 +11,7 @@ import {
   isPayloadTooLargeError,
   sendPayloadTooLarge,
 } from '../http/body-limits';
+import { redactError } from '../logging/log-redaction';
 
 const IS_PROD = process.env.NODE_ENV === 'production';
 
@@ -63,9 +64,13 @@ export class HttpExceptionFilter implements ExceptionFilter {
     if (isServerError && IS_PROD) {
       message = 'Internal Server Error';
       errorCode = 'INTERNAL_SERVER_ERROR';
-      // Log stack trace internally for server errors in production
+      // Log redacted error metadata internally for server errors in production (#1491)
       if (exception instanceof Error) {
-        console.error('[HttpExceptionFilter] Server Error:', exception.stack);
+        const redacted = redactError(exception);
+        console.error(
+          '[HttpExceptionFilter] Server Error:',
+          redacted.stack ?? redacted.message,
+        );
       }
     } else if (isHttpException) {
       const exceptionResponse = exception.getResponse();

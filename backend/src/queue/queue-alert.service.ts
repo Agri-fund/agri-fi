@@ -139,4 +139,58 @@ export class QueueAlertService {
       )}** has been above **${this.threshold}** messages for over **5 minutes**. Current ready messages: ${currentCount}.`,
     );
   }
+
+  /**
+   * Emit an operational treasury shortfall alert through the shared alert path.
+   * The payload always carries the account role and projected shortfall, and all
+   * account identifiers and secrets are masked before dispatch.
+   */
+  async emitTreasuryShortfallAlert(payload: {
+    accountRole: string;
+    accountId?: string;
+    currency: string;
+    projectedBalance: number;
+    threshold: number;
+    projectedShortfall: number;
+    secret?: string;
+  }): Promise<void> {
+    const maskedAccountId = this.maskIdentifier(payload.accountId);
+    const maskedSecret = payload.secret ? this.maskSecret(payload.secret) : undefined;
+
+    const lines = [
+      `⚠️ Treasury balance alert for role **${payload.accountRole}**`,
+      `Currency: **${payload.currency}**`,
+      `Projected balance: ${payload.projectedBalance}`,
+      `Warning threshold: ${payload.threshold}`,
+      `Projected shortfall: **${payload.projectedShortfall}**`,
+      `Account: ${maskedAccountId}`,
+    ];
+    if (maskedSecret) {
+      lines.push(`Secret: ${maskedSecret}`);
+    }
+
+    await this.sendAlert(lines.join('\n'));
+  }
+
+  /**
+   * Mask an account identifier, keeping only a short prefix/suffix for correlation.
+   */
+  maskIdentifier(identifier?: string): string {
+    if (!identifier) {
+      return '[redacted]';
+    }
+    const trimmed = identifier.trim();
+    if (trimmed.length <= 4) {
+      return '****';
+    }
+    const visible = Math.min(4, Math.floor(trimmed.length / 4));
+    return `${trimmed.slice(0, visible)}****${trimmed.slice(-visible)}`;
+  }
+
+  /**
+   * Fully mask a secret so it can never be recovered from alert output.
+   */
+  maskSecret(secret: string): string {
+    return secret ? '[redacted]' : '[redacted]';
+  }
 }

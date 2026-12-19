@@ -10,6 +10,8 @@ import { useDashboardData } from "../../../../hooks/useDashboardData";
 import { useCurrencyConversion } from "../../../../hooks/useCurrencyConversion";
 import { useCurrencyFormat } from "../../../../hooks/useCurrencyFormat";
 import { useNumberFormat } from "../../../../hooks/useNumberFormat";
+import { formatDateOnly } from "../../../../lib/dateOnly";
+import { useOfflineMutations } from "../../../../hooks/useOfflineMutations";
 import DashboardLayout from "../../../../components/DashboardLayout";
 import StatCard from "../../../../components/StatCard";
 import DualCurrencyStatCard from "../../../../components/DualCurrencyStatCard";
@@ -103,6 +105,14 @@ export default function InvestorDashboard() {
   const { formatNumber } = useNumberFormat();
   const router = useRouter();
   const { data, loading, isOffline } = useDashboardData();
+  const {
+    isOnline,
+    pendingMutations,
+    conflicts,
+    queueMutation,
+    resolveConflict,
+    cancelMutation,
+  } = useOfflineMutations();
   const [filter, setFilter] = useState<"all" | "confirmed" | "pending">("all");
   const [tab, setTab] = useState<Tab>("portfolio");
   const [referralData, setReferralData] = useState<ReferralAnalytics | null>(null);
@@ -175,9 +185,17 @@ export default function InvestorDashboard() {
 
   // A funded deal is "delayed" once it is past its target maturity (delivery)
   // date but has not yet been delivered, completed, or failed.
+  // delivery_date is a date-only value, so compare against UTC midnight to
+  // avoid timezone/DST shifting the boundary.
   const isDealDelayed = (deal: Investment["deal"]) => {
     if (!deal.delivery_date) return false;
-    const due = new Date(deal.delivery_date).getTime();
+    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(deal.delivery_date));
+    if (!match) return false;
+    const due = Date.UTC(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+    );
     if (Number.isNaN(due)) return false;
     return (
       Date.now() > due &&
@@ -218,19 +236,22 @@ export default function InvestorDashboard() {
     <DashboardLayout user={user}>
       <div className="page-content">
         {/* Header */}
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 sm:gap-4">
           <div>
             <p className="text-sm text-slate-500 mb-1">Portfolio overview</p>
             <h1 className="page-title">Investor Dashboard</h1>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Link
               href="/transparency"
-              className="btn-secondary flex-shrink-0 text-sm"
+              className="btn-secondary flex-shrink-0 text-sm min-h-[44px] inline-flex items-center justify-center"
             >
               🔍 Transparency
             </Link>
-            <Link href="/marketplace" className="btn-primary flex-shrink-0">
+            <Link
+              href="/marketplace"
+              className="btn-primary flex-shrink-0 min-h-[44px] inline-flex items-center justify-center"
+            >
               Browse Deals →
             </Link>
           </div>
@@ -238,7 +259,7 @@ export default function InvestorDashboard() {
 
         {/* Offline indicator: shown when we're displaying last-cached data because
             the latest background refresh failed (e.g. intermittent mobile network). */}
-        {isOffline && (
+        {(isOffline || !isOnline) && (
           <div
             role="status"
             className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-medium text-slate-500"
@@ -247,7 +268,110 @@ export default function InvestorDashboard() {
               className="inline-block h-1.5 w-1.5 rounded-full bg-slate-400"
               aria-hidden="true"
             />
-            Viewing offline data — showing your last synced portfolio
+            {!isOnline
+              ? "You are offline — pending changes will sync when you reconnect"
+              : "Viewing offline data — showing your last synced portfolio"}
+          </div>
+        )}
+
+        {/* Pending queued mutations: visible without hiding pending work. */}
+        {pendingMutations.length > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800"
+          >
+            <p className="font-semibold mb-2">
+              {pendingMutations.length} pending change
+              {pendingMutations.length !== 1 ? "s" : ""} queued
+              {isOnline ? " — syncing…" : " — will sync on reconnect"}
+            </p>
+            <ul className="space-y-2">
+              {pendingMutations.map((m) => (
+                <li
+                  key={m.id}
+                  className="flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="text-xs">
+                    {m.label}
+                    <span className="ml-2 font-mono text-[10px] text-blue-500">
+                      #{m.idempotencyKey.slice(0, 8)}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => cancelMutation(m.id)}
+                    className="min-h-[44px] min-w-[44px] px-3 rounded-lg border border-blue-300 bg-white text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                  >
+                    Cancel
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* Conflict resolution: identifies competing values and actions. */}
+        {conflicts.length > 0 && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          >
+            <p className="font-semibold mb-2">
+              {conflicts.length} conflict
+              {conflicts.length !== 1 ? "s" : ""} need resolution
+            </p>
+            <ul className="space-y-3">
+              {conflicts.map((c) => (
+                <li
+                  key={c.id}
+                  className="rounded-lg bg-white/70 p-3 space-y-2"
+                >
+                  <p className="text-xs font-semibold">{c.label}</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    <div className="rounded-lg bg-slate-50 p-2">
+                      <p className="text-[10px] uppercase text-slate-400 font-semibold">
+                        Your queued value
+                      </p>
+                      <p className="font-bold text-slate-900 mt-0.5">
+                        {c.localValue}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 p-2">
+                      <p className="text-[10px] uppercase text-slate-400 font-semibold">
+                        Server value
+                      </p>
+                      <p className="font-bold text-slate-900 mt-0.5">
+                        {c.serverValue}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => resolveConflict(c.id, "keep-local")}
+                      className="min-h-[44px] px-3 rounded-lg bg-violet-600 text-white text-xs font-semibold hover:bg-violet-700"
+                    >
+                      Keep mine
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => resolveConflict(c.id, "keep-server")}
+                      className="min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      Use server value
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => cancelMutation(c.id)}
+                      className="min-h-[44px] px-3 rounded-lg border border-red-300 bg-white text-xs font-semibold text-red-600 hover:bg-red-100"
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
 
@@ -325,7 +449,7 @@ export default function InvestorDashboard() {
         <ReferralDashboard data={referralData} loading={referralLoading} />
 
         {/* Tabs */}
-        <div className="flex gap-1 bg-slate-100 rounded-xl p-1 w-fit">
+        <div className="flex flex-wrap gap-1 bg-slate-100 rounded-xl p-1 w-full sm:w-fit">
           {(
             [
               { key: "portfolio", label: "📊 Portfolio" },
@@ -336,7 +460,8 @@ export default function InvestorDashboard() {
             <button
               key={t.key}
               onClick={() => setTab(t.key)}
-              className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+              aria-pressed={tab === t.key}
+              className={`min-h-[44px] px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
                 tab === t.key
                   ? "bg-white shadow-sm text-slate-900"
                   : "text-slate-500 hover:text-slate-700"
@@ -357,12 +482,13 @@ export default function InvestorDashboard() {
             )}
 
             {investments.length > 0 && (
-              <div className="flex gap-1 bg-slate-100 rounded-xl p-1 w-fit">
+              <div className="flex flex-wrap gap-1 bg-slate-100 rounded-xl p-1 w-full sm:w-fit">
                 {(["all", "confirmed", "pending"] as const).map((f) => (
                   <button
                     key={f}
                     onClick={() => setFilter(f)}
-                    className={`px-4 py-2 rounded-lg text-sm font-semibold capitalize transition-all ${
+                    aria-pressed={filter === f}
+                    className={`min-h-[44px] px-4 py-2 rounded-lg text-sm font-semibold capitalize transition-all ${
                       filter === f
                         ? "bg-white shadow-sm text-slate-900"
                         : "text-slate-500 hover:text-slate-700"
@@ -469,7 +595,7 @@ export default function InvestorDashboard() {
                               {isDealDelayed(inv.deal) && (
                                 <span
                                   className="badge-red"
-                                  title={`Past target maturity date (${inv.deal.delivery_date})`}
+                                  title={`Past target maturity date (${formatDateOnly(inv.deal.delivery_date)})`}
                                 >
                                   ⚠ Delayed
                                 </span>
@@ -546,18 +672,34 @@ export default function InvestorDashboard() {
                           {/* Deal Health Indicators — Issue #1002 */}
                           <DealHealthWidget dealId={inv.deal.id} compact />
 
-                          <div className="flex gap-2 mt-auto">
+                          <p className="text-[11px] text-slate-400">
+                            Invested{" "}
+                            <time dateTime={inv.created_at}>
+                              {formatDateOnly(inv.created_at)}
+                            </time>
+                            {inv.deal.delivery_date && (
+                              <>
+                                {" · "}Maturity{" "}
+                                <time dateTime={inv.deal.delivery_date}>
+                                  {formatDateOnly(inv.deal.delivery_date)}
+                                </time>
+                              </>
+                            )}
+                          </p>
+
+                          <div className="flex flex-wrap gap-2 mt-auto">
                             <Link
                               href={`/marketplace/${inv.deal.id}`}
-                              className="btn-secondary text-xs py-2 text-center flex-1"
+                              className="btn-secondary text-xs py-2 text-center flex-1 min-h-[44px] inline-flex items-center justify-center"
                             >
                               View Deal →
                             </Link>
                             {inv.status === "confirmed" && (
                               <button
                                 onClick={() => setTab("certificates")}
-                                className="btn-secondary text-xs py-2 px-3"
+                                className="btn-secondary text-xs py-2 px-3 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
                                 title="View certificate"
+                                aria-label="View certificate"
                               >
                                 🏆
                               </button>
@@ -568,7 +710,20 @@ export default function InvestorDashboard() {
                               investmentId={inv.id}
                               status={inv.status}
                               createdAt={inv.created_at}
-                              onCancelled={() => window.location.reload()}
+                              onCancelled={() => {
+                                if (!isOnline) {
+                                  queueMutation({
+                                    id: `cancel-${inv.id}`,
+                                    label: `Cancel investment ${inv.deal.token_symbol}`,
+                                    idempotencyKey: `cancel-investment-${inv.id}`,
+                                    method: "POST",
+                                    url: `/api/investments/${inv.id}/cancel`,
+                                    body: { investmentId: inv.id },
+                                  });
+                                  return;
+                                }
+                                window.location.reload();
+                              }}
                             />
                           )}
                         </div>

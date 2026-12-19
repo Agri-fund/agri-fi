@@ -851,11 +851,38 @@ interface BlockchainTabProps {
 
 function BlockchainTab({ token, toast }: BlockchainTabProps) {
   const [contractId, setContractId] = useState('');
-  const [action, setAction] = useState<'approve' | 'pause' | 'fail' | 'milestone' | 'distribute'>('approve');
+  const [action, setAction] = useState<'approve' | 'pause' | 'unpause' | 'fail' | 'milestone' | 'distribute'>('approve');
   const [milestoneIndex, setMilestoneIndex] = useState(0);
   const [revenueAmount, setRevenueAmount] = useState('');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<string | null>(null);
+  const [pauseStatus, setPauseStatus] = useState<{ paused: boolean; status?: string } | null>(null);
+
+  useEffect(() => {
+    if (!contractId.trim()) {
+      setPauseStatus(null);
+      return;
+    }
+    const controller = new AbortController();
+    fetch(`/api/soroban/campaign/${contractId.trim()}/state`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then((state) => {
+        if (state) {
+          setPauseStatus({
+            paused: state.paused === true || String(state.status).toLowerCase() === 'paused',
+            status: state.status,
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [contractId, token]);
 
   const handleAction = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -898,6 +925,21 @@ function BlockchainTab({ token, toast }: BlockchainTabProps) {
         </p>
       </div>
 
+      {pauseStatus && (
+        <div
+          role="status"
+          className={`rounded-xl p-3 text-sm font-semibold ${
+            pauseStatus.paused
+              ? 'bg-amber-100 text-amber-900'
+              : 'bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {pauseStatus.paused
+            ? 'Contract operations are paused'
+            : `Contract is active${pauseStatus.status ? ` (${pauseStatus.status})` : ''}`}
+        </div>
+      )}
+
       <div className="grid sm:grid-cols-2 gap-5">
         {/* Action form */}
         <div className="card p-5">
@@ -913,11 +955,12 @@ function BlockchainTab({ token, toast }: BlockchainTabProps) {
               <label className="label">Action</label>
               <select className="select" value={action}
                 onChange={e => setAction(e.target.value as typeof action)}>
-                <option value="approve">✅ Approve Campaign</option>
-                <option value="milestone">📍 Release Milestone</option>
-                <option value="distribute">💰 Distribute Revenue</option>
+                <option value="approve" disabled={pauseStatus?.paused}>✅ Approve Campaign</option>
+                <option value="milestone" disabled={pauseStatus?.paused}>📍 Release Milestone</option>
+                <option value="distribute" disabled={pauseStatus?.paused}>💰 Distribute Revenue</option>
                 <option value="pause">⏸ Pause Campaign</option>
-                <option value="fail">❌ Mark Failed</option>
+                <option value="unpause">▶️ Resume Campaign</option>
+                <option value="fail" disabled={pauseStatus?.paused}>❌ Mark Failed</option>
               </select>
             </div>
 
@@ -938,7 +981,16 @@ function BlockchainTab({ token, toast }: BlockchainTabProps) {
               </div>
             )}
 
-            <button type="submit" disabled={loading} className="btn-primary w-full">
+            <button
+              type="submit"
+              disabled={
+                loading ||
+                (pauseStatus?.paused === true &&
+                  action !== 'pause' &&
+                  action !== 'unpause')
+              }
+              className="btn-primary w-full"
+            >
               {loading ? 'Submitting…' : 'Execute On-Chain'}
             </button>
           </form>

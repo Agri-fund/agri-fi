@@ -13,12 +13,31 @@ import {
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { IsString, MaxLength, MinLength } from 'class-validator';
+import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { RolesGuard } from '../common/guards';
 import { AuditRetentionService } from './audit-retention.service';
 
 class RequestAuditArchiveRetrievalDto {
+  @IsString()
+  @MinLength(10)
+  @MaxLength(1000)
+  reason: string;
+}
+
+class PlaceLegalHoldDto {
+  @IsString()
+  @MinLength(10)
+  @MaxLength(1000)
+  reason: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  retentionClass?: string;
+}
+
+class ReleaseLegalHoldDto {
   @IsString()
   @MinLength(10)
   @MaxLength(1000)
@@ -92,5 +111,50 @@ export class AuditRetentionController {
     @Param('id', ParseUUIDPipe) requestId: string,
   ) {
     return this.retentionService.retrieveApproved(requestId, req.user.id);
+  }
+
+  @Post('audit-archives/:id/legal-holds')
+  @ApiOperation({
+    summary: 'Place a legal hold on a retained audit record',
+  })
+  placeLegalHold(
+    @Request() req: AdminRequest,
+    @Param('id', ParseUUIDPipe) archiveRecordId: string,
+    @Body() dto: PlaceLegalHoldDto,
+  ) {
+    return this.retentionService.placeLegalHold(
+      archiveRecordId,
+      req.user.id,
+      dto.reason,
+      dto.retentionClass,
+    );
+  }
+
+  @Post('audit-archives/:id/legal-holds/release')
+  @ApiOperation({
+    summary: 'Release a legal hold on a retained audit record',
+  })
+  releaseLegalHold(
+    @Request() req: AdminRequest,
+    @Param('id', ParseUUIDPipe) archiveRecordId: string,
+    @Body() dto: ReleaseLegalHoldDto,
+  ) {
+    return this.retentionService.releaseLegalHold(
+      archiveRecordId,
+      req.user.id,
+      dto.reason,
+    );
+  }
+
+  @Get('audit-archives/near-expiry')
+  @ApiOperation({
+    summary: 'List retained audit records nearing expiry for review',
+  })
+  listNearExpiry(
+    @Query('limit', new DefaultValuePipe(100), ParseIntPipe) limit: number,
+    @Query('withinDays', new DefaultValuePipe(30), ParseIntPipe)
+    withinDays: number,
+  ) {
+    return this.retentionService.listNearExpiry(limit, withinDays);
   }
 }

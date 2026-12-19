@@ -1,9 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { PaymentDistribution } from '../escrow/entities/payment-distribution.entity';
 import { User } from '../auth/entities/user.entity';
 import { FeeCalculatorService } from './fee-calculator.service';
+import { InvoiceSequenceService } from './invoice-sequence.service';
 import PDFDocument from 'pdfkit';
 
 export interface InvoiceData {
@@ -31,17 +32,18 @@ export class InvoiceService {
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
     private readonly feeCalculatorService: FeeCalculatorService,
+    @Optional()
+    private readonly invoiceSequenceService?: InvoiceSequenceService,
   ) {}
 
   async getInvoiceData(
     paymentDistributionId: string,
     investorId: string,
   ): Promise<InvoiceData> {
-    const paymentDistribution =
-      await this.paymentDistributionRepo.findOne({
-        where: { id: paymentDistributionId },
-        relations: ['tradeDeal'],
-      });
+    const paymentDistribution = await this.paymentDistributionRepo.findOne({
+      where: { id: paymentDistributionId },
+      relations: ['tradeDeal'],
+    });
 
     if (!paymentDistribution) {
       throw new Error('Payment distribution not found');
@@ -70,8 +72,22 @@ export class InvoiceService {
     const platformFeeUsd = platformSuccessFee?.amount ?? 0;
     const netAmountUsd = amountUsd - platformFeeUsd;
 
+    let invoiceNumber = `INV-${paymentDistributionId.substring(0, 8).toUpperCase()}`;
+    if (this.invoiceSequenceService) {
+      const allocated = await this.invoiceSequenceService.allocateInvoice({
+        paymentDistributionId,
+        investorId,
+        tradeDealId: paymentDistribution.tradeDealId,
+        amountUsd: amountUsd.toFixed(2),
+        platformFeeUsd: platformFeeUsd.toFixed(2),
+        netAmountUsd: netAmountUsd.toFixed(2),
+        currency: 'USD',
+      });
+      invoiceNumber = allocated.invoiceNumber;
+    }
+
     return {
-      invoiceNumber: `INV-${paymentDistributionId.substring(0, 8).toUpperCase()}`,
+      invoiceNumber,
       investorName: `Investor ${investorId.substring(0, 8)}`,
       investorId,
       dealName: paymentDistribution.tradeDeal?.title || 'Unknown Deal',
@@ -81,7 +97,9 @@ export class InvoiceService {
       platformFeeRatePercent: (platformSuccessFee?.ratePercent ?? 0).toString(),
       netAmountUsd: netAmountUsd.toFixed(2),
       currency: 'USD',
-      disbursementDate: paymentDistribution.createdAt.toISOString().split('T')[0],
+      disbursementDate: paymentDistribution.createdAt
+        .toISOString()
+        .split('T')[0],
       dueDate: new Date(
         paymentDistribution.createdAt.getTime() + 30 * 24 * 60 * 60 * 1000,
       )
@@ -92,7 +110,7 @@ export class InvoiceService {
     };
   }
 
-  generateInvoicePdf(data: InvoiceData, locale: string = 'en'): Buffer {
+  generateInvoicePdf(data: InvoiceData, _locale: string = 'en'): Buffer {
     const doc = new PDFDocument({ margin: 50, size: 'A4' });
     const chunks: Buffer[] = [];
 
@@ -126,26 +144,32 @@ export class InvoiceService {
     doc.text('Description', 50, tableTop);
     doc.text('Amount', 400, tableTop);
 
-    doc.moveTo(50, tableTop + 20).lineTo(550, tableTop + 20).stroke();
+    doc
+      .moveTo(50, tableTop + 20)
+      .lineTo(550, tableTop + 20)
+      .stroke();
 
     // Table rows
     doc.fontSize(12).font('Helvetica');
     doc.text('Disbursement Amount', 50, tableTop + 40);
     doc.text(`${data.amountUsd} ${data.currency}`, 400, tableTop + 40);
 
-    doc.text(`Platform Fee (${data.platformFeeRatePercent}%)`, 50, tableTop + 60);
+    doc.text(
+      `Platform Fee (${data.platformFeeRatePercent}%)`,
+      50,
+      tableTop + 60,
+    );
     doc.text(`${data.platformFeeUsd} ${data.currency}`, 400, tableTop + 60);
 
-    doc.moveTo(50, tableTop + 80).lineTo(550, tableTop + 80).stroke();
+    doc
+      .moveTo(50, tableTop + 80)
+      .lineTo(550, tableTop + 80)
+      .stroke();
 
     // Total
     doc.fontSize(14).font('Helvetica-Bold');
     doc.text('Net Amount', 50, tableTop + 100);
-    doc.text(
-      `${data.netAmountUsd} ${data.currency}`,
-      400,
-      tableTop + 100,
-    );
+    doc.text(`${data.netAmountUsd} ${data.currency}`, 400, tableTop + 100);
 
     // Footer
     doc.fontSize(10).font('Helvetica');
@@ -154,11 +178,7 @@ export class InvoiceService {
       50,
       700,
     );
-    doc.text(
-      'For questions, contact support@agri-fi.com',
-      50,
-      720,
-    );
+    doc.text('For questions, contact support@agri-fi.com', 50, 720);
 
     doc.end();
 

@@ -17,9 +17,43 @@ export class ConfigValidationError extends Error {
     this.name = 'ConfigValidationError';
     this.invalidKeys = invalidKeys;
   }
+
+  const SECRET_ENV_VARS = new Set([
+    'JWT_SECRET',
+    'STELLAR_PLATFORM_SECRET',
+    'RABBITMQ_URL',
+    'REDIS_URL',
+    'ENCRYPTION_KEY',
+    'DATABASE_PASSWORD',
+    'DATABASE_URL',
+  ]);
+
+  /** Safe, value-free representation for startup diagnostics and operational logs. */
+  export function getEnvSchemaSummary(): Record<string, { required: boolean; secret: boolean }> {
+    return Object.fromEntries(
+      (REQUIRED_ENV_VARS as readonly string[])
+        .concat([
+          'NODE_ENV',
+          'STELLAR_NETWORK',
+          'DATABASE_POOL_MIN',
+          'DATABASE_POOL_MAX',
+          'HTTP_JSON_BODY_LIMIT_BYTES',
+          'HTTP_WEBHOOK_BODY_LIMIT_BYTES',
+          'HTTP_MULTIPART_FILE_LIMIT_BYTES',
+          'CLAM_SCAN_ENABLED',
+        ])
+        .map((key) => [
+          key,
+          { required: (REQUIRED_ENV_VARS as readonly string[]).includes(key), secret: SECRET_ENV_VARS.has(key) },
+        ]),
+    );
+  }
 }
 
 export const envValidationSchema = Joi.object({
+  NODE_ENV: Joi.string()
+    .valid('development', 'test', 'staging', 'production')
+    .default('development'),
   DATABASE_URL: Joi.string().required().trim(),
   JWT_SECRET: Joi.string().required().trim(),
   STELLAR_PLATFORM_SECRET: Joi.string().required().trim(),
@@ -83,6 +117,18 @@ export const envValidationSchema = Joi.object({
     otherwise: Joi.optional(),
   }),
   ESCROW_BATCH_SIZE: Joi.number().integer().min(1).max(95).default(95),
+  QUEUE_MAX_RETRIES: Joi.number().integer().min(1).max(20).default(3),
+  QUEUE_RETRY_BASE_DELAY_MS: Joi.number()
+    .integer()
+    .min(10)
+    .max(60_000)
+    .default(1000),
+  QUEUE_RETRY_MAX_DELAY_MS: Joi.number()
+    .integer()
+    .min(100)
+    .max(600_000)
+    .default(30_000),
+  QUEUE_RETRY_JITTER_RATIO: Joi.number().min(0).max(1).default(0.25),
   SENSOR_TEMP_MIN: Joi.number().default(-5),
   SENSOR_TEMP_MAX: Joi.number().default(45),
   SENSOR_HUMIDITY_MIN: Joi.number().default(20),

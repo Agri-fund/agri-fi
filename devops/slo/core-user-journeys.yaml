@@ -1,0 +1,20 @@
+apiVersion: observability.agri-fi.io/v1
+kind: ServiceLevelObjectives
+metadata:
+  name: core-user-journeys
+  approval: "Required: platform-oncall and product-owner approval"
+spec:
+  window: 30d
+  journeys:
+    signup:
+      availability: 99.9
+      latency_p95_ms: 1500
+    investment:
+      availability: 99.9
+      latency_p95_ms: 2000
+    payout:
+      availability: 99.95
+      latency_p95_ms: 3000
+    document_upload:
+      availability: 99.5
+      latency_p95_ms: 5000

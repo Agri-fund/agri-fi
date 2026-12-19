@@ -12,6 +12,12 @@ import { ESCROW_MAX_DELIVERY_ATTEMPTS } from '../queue/queue.dlq.constants';
 import { ESCROW_ROUTING_KEYS } from '../queue/queue-ownership.constants';
 import { QueueAnalyticsService } from '../queue/queue-analytics.service';
 import { QueueBackpressureService } from '../queue/queue-backpressure.service';
+import {
+  RmqGracefulShutdownCoordinator,
+  ShutdownDrainReport,
+  TrackedDeliveryHandle,
+  resolveShutdownDrainTimeoutMs,
+} from '../queue/rmq-graceful-shutdown';
 
 interface DealDeliveredPayload {
   tradeDealId: string;
@@ -48,13 +54,10 @@ export class EscrowConsumer implements OnApplicationShutdown {
   private readonly logger = new Logger(EscrowConsumer.name);
 
   /**
-   * Tracks all in-flight handler promises so onApplicationShutdown can await
-   * them before the process exits, satisfying #696.
+   * Coordinates consumer cancellation, bounded drain timeout, abort signaling,
+   * and safe requeue handoff for active RabbitMQ deliveries (#696, #1490).
    */
-  private readonly activeJobs = new Set<Promise<void>>();
-
-  /** Set to true once shutdown is signalled — new messages are nacked. */
-  private shuttingDown = false;
+  private readonly shutdownCoordinator: RmqGracefulShutdownCoordinator;
 
   constructor(
     private readonly escrowService: EscrowService,
@@ -64,25 +67,26 @@ export class EscrowConsumer implements OnApplicationShutdown {
     private readonly dlqTotal?: Counter<string>,
     @Optional() private readonly analytics?: QueueAnalyticsService,
     @Optional() private readonly backpressure?: QueueBackpressureService,
-  ) {}
+  ) {
+    this.shutdownCoordinator = new RmqGracefulShutdownCoordinator(
+      EscrowConsumer.name,
+      resolveShutdownDrainTimeoutMs(process.env.WORKER_SHUTDOWN_DRAIN_MS),
+    );
+  }
 
-  // ── Shutdown hook (#696) ────────────────────────────────────────────────────
+  // ── Shutdown hook (#696, #1490) ─────────────────────────────────────────────
 
   /**
    * Called by NestJS when the application receives a shutdown signal.
-   * Stops accepting new messages and waits for in-flight handlers to complete.
+   * Stops consumption before draining active deliveries up to
+   * WORKER_SHUTDOWN_DRAIN_MS, then safely hands off remaining deliveries.
    */
   async onApplicationShutdown(signal?: string): Promise<void> {
-    this.shuttingDown = true;
-    this.logger.log(
-      `EscrowConsumer shutting down (signal: ${signal ?? 'unknown'}) — waiting for ${this.activeJobs.size} in-flight job(s)`,
-    );
+    await this.shutdown(signal);
+  }
 
-    if (this.activeJobs.size > 0) {
-      await Promise.allSettled(Array.from(this.activeJobs));
-    }
-
-    this.logger.log('EscrowConsumer shutdown complete — all jobs finished');
+  async shutdown(signal?: string): Promise<ShutdownDrainReport> {
+    return this.shutdownCoordinator.beginShutdown(signal);
   }
 
   // ── Event handler ────────────────────────────────────────────────────────────
@@ -166,40 +170,61 @@ export class EscrowConsumer implements OnApplicationShutdown {
     const channel = context.getChannelRef();
     const originalMsg = context.getMessage();
 
-    if (this.shuttingDown) {
-      // Return message to queue so the next healthy replica picks it up
-      this.logger.warn(
-        `deal.delivered received during shutdown — requeueing message for deal ${payload?.tradeDealId}`,
-      );
-      channel.nack(originalMsg, false, true);
-      return;
-    }
-
-    const startedAt = Date.now();
-    this.backpressure?.markStart();
-    const job = this.processDealDelivered(payload, context)
-      .then(() => {
-        const durationMs = Date.now() - startedAt;
-        const failed = Boolean((originalMsg as any)?.__queueFailed);
-        this.analytics?.record('deal.delivered', failed ? 'nacked' : 'acked', durationMs);
-        this.backpressure?.record(durationMs, !failed);
-      })
-      .catch((err) => {
-        const durationMs = Date.now() - startedAt;
-        this.analytics?.record('deal.delivered', 'nacked', durationMs);
-        this.backpressure?.record(durationMs, false);
-        this.logger.error(`Unhandled escrow consumer error: ${err?.message}`);
-      })
-      .finally(async () => {
-        this.activeJobs.delete(job);
-        try {
-          await this.backpressure?.maybeApply(channel);
-        } catch (e: any) {
-          this.logger.warn(`Failed to apply queue backpressure: ${e?.message}`);
-        }
-      });
-
-    this.activeJobs.add(job);
+    this.shutdownCoordinator.trackDelivery(
+      channel,
+      originalMsg,
+      'deal.delivered',
+      async (handle: TrackedDeliveryHandle) => {
+        const safeChannel = {
+          ...channel,
+          ack: (m: any) => {
+            if (m === originalMsg) {
+              handle.ack();
+            } else {
+              channel.ack(m);
+            }
+          },
+          nack: (m: any, allUpTo?: boolean, requeue?: boolean) => {
+            if (m === originalMsg) {
+              handle.nack(Boolean(requeue));
+            } else {
+              channel.nack(m, allUpTo, requeue);
+            }
+          },
+        };
+        const safeContext = {
+          ...context,
+          getChannelRef: () => safeChannel,
+          getMessage: () => originalMsg,
+        } as RmqContext;
+        await this.processDealDelivered(payload, safeContext);
+      },
+      {
+        onStart: () => {
+          this.backpressure?.markStart();
+        },
+        onSettled: (failed, durationMs) => {
+          this.analytics?.record(
+            'deal.delivered',
+            failed ? 'nacked' : 'acked',
+            durationMs,
+          );
+          this.backpressure?.record(durationMs, !failed);
+        },
+        onError: (err: any) => {
+          this.logger.error(`Unhandled escrow consumer error: ${err?.message}`);
+        },
+        onFinally: async () => {
+          try {
+            await this.backpressure?.maybeApply(channel);
+          } catch (e: any) {
+            this.logger.warn(
+              `Failed to apply queue backpressure: ${e?.message}`,
+            );
+          }
+        },
+      },
+    );
   }
 
   private async processDealDelivered(

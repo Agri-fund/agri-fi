@@ -36,6 +36,56 @@ const SOURCE_TABLES = [
 
 const ARCHIVE_BATCH_SIZE = 100;
 const DEFAULT_HOT_RETENTION_DAYS = 30;
+const NEAR_EXPIRY_REVIEW_WINDOW_DAYS = 30;
+
+export interface RetentionClassDefinition {
+  name: string;
+  retentionDays: number;
+  description: string;
+}
+
+export const DEFAULT_RETENTION_CLASSES: RetentionClassDefinition[] = [
+  {
+    name: 'financial_transaction',
+    retentionDays: 7 * 365,
+    description: 'Financial transaction records retained for 7 years.',
+  },
+  {
+    name: 'kyc_document',
+    retentionDays: 5 * 365,
+    description: 'KYC documents retained for 5 years.',
+  },
+  {
+    name: 'operational',
+    retentionDays: 365,
+    description: 'Operational audit records retained for 1 year.',
+  },
+  {
+    name: 'debug',
+    retentionDays: 90,
+    description: 'Debug audit records retained for 90 days.',
+  },
+];
+
+export interface LegalHoldRecord {
+  id: string;
+  sourceTable: string;
+  sourceId: string;
+  reason: string;
+  placedBy: string;
+  placedAt: Date;
+  releasedBy?: string;
+  releasedAt?: Date;
+}
+
+export interface NearExpiryReviewItem {
+  sourceTable: string;
+  sourceId: string;
+  logType: AuditLogType;
+  retentionUntil: Date;
+  daysUntilExpiry: number;
+  retentionClass: string;
+}
 
 interface AuditSourceRow {
   id: string;
@@ -58,6 +108,8 @@ export class AuditRetentionService {
   private readonly bucket: string;
   private readonly enabled: boolean;
   private readonly hotRetentionDays: number;
+  private readonly retentionClasses: Map<string, RetentionClassDefinition>;
+  private readonly legalHolds = new Map<string, LegalHoldRecord>();
   private readonly s3: S3Client;
 
   constructor(
@@ -94,6 +146,8 @@ export class AuditRetentionService {
         'AUDIT_ARCHIVE_S3_BUCKET is required when AUDIT_RETENTION_ENABLED=true.',
       );
     }
+
+    this.retentionClasses = this.loadRetentionClasses();
 
     this.s3 = new S3Client({
       region: this.config.get<string>('AWS_REGION', 'us-east-1'),
@@ -139,9 +193,16 @@ export class AuditRetentionService {
         `WITH expired AS (
            DELETE FROM "${table.name}"
            WHERE "retention_until" <= now()
+             AND NOT EXISTS (
+               SELECT 1 FROM "audit_legal_holds" hold
+               WHERE hold."source_table" = $1
+                 AND hold."source_id" = "${table.name}"."id"
+                 AND hold."released_at" IS NULL
+             )
            RETURNING 1
          )
          SELECT count(*)::text AS count FROM expired`,
+        [table.name],
       );
       result.deletedFromPrimary += Number(expiredRows[0]?.count ?? 0);
     }
@@ -344,6 +405,181 @@ export class AuditRetentionService {
     this.runsCounter.inc({ status: 'failure' });
   }
 
+  getRetentionClasses(): RetentionClassDefinition[] {
+    return Array.from(this.retentionClasses.values());
+  }
+
+  async placeLegalHold(
+    sourceTable: string,
+    sourceId: string,
+    reason: string,
+    placedBy: string,
+  ): Promise<LegalHoldRecord> {
+    if (!reason?.trim() || reason.trim().length < 10) {
+      throw new BadRequestException(
+        'A legal hold reason of at least 10 characters is required.',
+      );
+    }
+    const holdKey = `${sourceTable}:${sourceId}`;
+    const existing = this.legalHolds.get(holdKey);
+    if (existing && !existing.releasedAt) {
+      throw new ConflictException('An active legal hold already exists.');
+    }
+
+    const hold: LegalHoldRecord = {
+      id: `${holdKey}:${Date.now()}`,
+      sourceTable,
+      sourceId,
+      reason: reason.trim(),
+      placedBy,
+      placedAt: new Date(),
+    };
+    this.legalHolds.set(holdKey, hold);
+
+    await this.auditService.logEvent({
+      actorId: placedBy,
+      actorRole: 'admin',
+      route: 'POST /api/v1/admin/audit-legal-holds',
+      statusCode: 201,
+      logType: 'operational',
+      retentionUntil: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+      requestDetails: {
+        action: 'legal_hold_placed',
+        holdId: hold.id,
+        sourceTable,
+        sourceId,
+        reason: hold.reason,
+      },
+    });
+
+    return hold;
+  }
+
+  async releaseLegalHold(
+    sourceTable: string,
+    sourceId: string,
+    releasedBy: string,
+    releaseReason: string,
+  ): Promise<LegalHoldRecord> {
+    const holdKey = `${sourceTable}:${sourceId}`;
+    const hold = this.legalHolds.get(holdKey);
+    if (!hold || hold.releasedAt) {
+      throw new NotFoundException('Active legal hold not found.');
+    }
+
+    hold.releasedBy = releasedBy;
+    hold.releasedAt = new Date();
+    this.legalHolds.set(holdKey, hold);
+
+    await this.auditService.logEvent({
+      actorId: releasedBy,
+      actorRole: 'admin',
+      route: 'POST /api/v1/admin/audit-legal-holds/:id/release',
+      statusCode: 200,
+      logType: 'operational',
+      retentionUntil: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+      requestDetails: {
+        action: 'legal_hold_released',
+        holdId: hold.id,
+        sourceTable,
+        sourceId,
+        releaseReason,
+      },
+    });
+
+    return hold;
+  }
+
+  isUnderLegalHold(sourceTable: string, sourceId: string): boolean {
+    const hold = this.legalHolds.get(`${sourceTable}:${sourceId}`);
+    return Boolean(hold && !hold.releasedAt);
+  }
+
+  async listNearExpiryForReview(): Promise<NearExpiryReviewItem[]> {
+    const items: NearExpiryReviewItem[] = [];
+    const windowEnd = new Date(
+      Date.now() + NEAR_EXPIRY_REVIEW_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+    );
+    for (const table of SOURCE_TABLES) {
+      const rows = (await this.dataSource.query(
+        `SELECT source."id" AS source_id,
+                source."log_type" AS log_type,
+                source."retention_until" AS retention_until
+         FROM "${table.name}" source
+         WHERE source."retention_until" > now()
+           AND source."retention_until" <= $1
+           AND NOT EXISTS (
+             SELECT 1 FROM "audit_legal_holds" hold
+             WHERE hold."source_table" = $2
+               AND hold."source_id" = source."id"
+               AND hold."released_at" IS NULL
+           )
+         ORDER BY source."retention_until" ASC
+         LIMIT $3`,
+        [windowEnd, table.name, ARCHIVE_BATCH_SIZE],
+      )) as Array<{
+        source_id: string;
+        log_type: AuditLogType;
+        retention_until: Date | string;
+      }>;
+      for (const row of rows) {
+        const retentionUntil = new Date(row.retention_until);
+        items.push({
+          sourceTable: table.name,
+          sourceId: row.source_id,
+          logType: row.log_type,
+          retentionUntil,
+          daysUntilExpiry: Math.ceil(
+            (retentionUntil.getTime() - Date.now()) / (24 * 60 * 60 * 1000),
+          ),
+          retentionClass: this.resolveRetentionClass(row.log_type),
+        });
+      }
+    }
+    return items;
+  }
+
+  private loadRetentionClasses(): Map<string, RetentionClassDefinition> {
+    const configured = this.config.get<unknown>('AUDIT_RETENTION_CLASSES');
+    const classes = new Map<string, RetentionClassDefinition>();
+    for (const definition of DEFAULT_RETENTION_CLASSES) {
+      classes.set(definition.name, definition);
+    }
+    if (configured) {
+      try {
+        const parsed =
+          typeof configured === 'string'
+            ? (JSON.parse(configured) as RetentionClassDefinition[])
+            : (configured as RetentionClassDefinition[]);
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (
+              entry &&
+              typeof entry.name === 'string' &&
+              Number.isInteger(entry.retentionDays) &&
+              entry.retentionDays > 0
+            ) {
+              classes.set(entry.name, {
+                name: entry.name,
+                retentionDays: entry.retentionDays,
+                description: entry.description ?? '',
+              });
+            }
+          }
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Failed to parse AUDIT_RETENTION_CLASSES: ${(error as Error).message}`,
+        );
+      }
+    }
+    return classes;
+  }
+
+  private resolveRetentionClass(logType: AuditLogType): string {
+    return this.retentionClasses.has(logType) ? logType : 'operational';
+  }
+
   async complianceReport(): Promise<{
     policy: Record<AuditLogType, string>;
     archivedRecords: Array<{ logType: AuditLogType; count: string }>;
@@ -377,13 +613,12 @@ export class AuditRetentionService {
         count: rows[0].count,
       });
     }
+    const policy = {} as Record<AuditLogType, string>;
+    for (const definition of this.retentionClasses.values()) {
+      policy[definition.name as AuditLogType] = `${definition.retentionDays} days`;
+    }
     return {
-      policy: {
-        financial_transaction: '7 years',
-        kyc_document: '5 years',
-        operational: '1 year',
-        debug: '90 days',
-      },
+      policy,
       archivedRecords,
       pendingRetrievalRequests,
       expiredArchiveRecords,
@@ -468,6 +703,9 @@ export class AuditRetentionService {
       .getMany();
     let deleted = 0;
     for (const archiveRecord of expiredRecords) {
+      if (this.isUnderLegalHold(archiveRecord.sourceTable, archiveRecord.sourceId)) {
+        continue;
+      }
       await this.s3.send(
         new DeleteObjectCommand({
           Bucket: this.bucket,

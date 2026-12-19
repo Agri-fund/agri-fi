@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { createHash } from 'crypto';
 import { Repository } from 'typeorm';
 import { SystemAuditLog } from './entities/system-audit-log.entity';
 
@@ -41,6 +42,61 @@ export const QUANTUM_RESISTANT_ALGORITHMS = [
   'ML-KEM-768+X25519',
   'ML-DSA-65',
 ] as const;
+
+export interface AuditExportFilters {
+  startDate?: string;
+  endDate?: string;
+  accountId?: string;
+  action?: string;
+  actorId?: string;
+}
+
+export interface AuditExportManifest {
+  exportId: string;
+  generatedAt: string;
+  generatedBy: string;
+  filters: AuditExportFilters;
+  recordCount: number;
+  sha256: string;
+  algorithm: 'sha256';
+  maskingApplied: boolean;
+  encryptionApplied: boolean;
+}
+
+export interface AuditExportPackage {
+  manifest: AuditExportManifest;
+  records: Array<Record<string, any>>;
+}
+
+const SENSITIVE_KEY_PATTERN =
+  /(password|passwd|secret|token|api[_-]?key|private[_-]?key|credential|ssn|social[_-]?security|credit[_-]?card|card[_-]?number|cvv|authorization|cookie|session)/i;
+
+const MASK_VALUE = '[REDACTED]';
+
+function maskSensitiveValues(value: any): any {
+  if (Array.isArray(value)) return value.map((item) => maskSensitiveValues(item));
+  if (value && typeof value === 'object') {
+    const masked: Record<string, any> = {};
+    for (const [key, nested] of Object.entries(value)) {
+      masked[key] = SENSITIVE_KEY_PATTERN.test(key)
+        ? MASK_VALUE
+        : maskSensitiveValues(nested);
+    }
+    return masked;
+  }
+  return value;
+}
+
+function canonicalJson(value: any): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    return `{${keys
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
 
 function positiveInteger(value: string | undefined, fallback: number, max: number): number {
   if (value === undefined) return fallback;
@@ -246,5 +302,150 @@ export class AuditService {
       nonCompliantRecordIds,
       checkedAt: new Date(),
     };
+  }
+
+  /**
+   * Build a tamper-evident, accountable audit export for regulatory review.
+   * Sensitive values are masked, a SHA-256 manifest hash is computed over the
+   * canonical payload, and the export generation is written to the audit log.
+   */
+  async generateAccountableExport(
+    filters: AuditExportFilters,
+    requestedBy: string,
+  ): Promise<AuditExportPackage> {
+    if (!requestedBy) {
+      throw new BadRequestException('An authorized requester is required.');
+    }
+    const start = auditDate(filters.startDate);
+    const end = auditDate(filters.endDate);
+    if (start && end && start > end) {
+      throw new BadRequestException('startDate must be before endDate.');
+    }
+
+    const qb = this.auditRepository.createQueryBuilder('audit');
+    if (filters.actorId) qb.andWhere('audit.actorId = :actorId', { actorId: filters.actorId });
+    if (filters.action) qb.andWhere('audit.action = :action', { action: filters.action });
+    if (filters.accountId) {
+      qb.andWhere(
+        '(audit.actorId = :accountId OR audit.resourceId = :accountId)',
+        { accountId: filters.accountId },
+      );
+    }
+    if (start) qb.andWhere('audit.createdAt >= :start', { start });
+    if (end) qb.andWhere('audit.createdAt <= :end', { end });
+
+    const rows = await qb
+      .orderBy('audit.createdAt', 'ASC')
+      .addOrderBy('audit.id', 'ASC')
+      .getMany();
+
+    const records = rows.map((row) => ({
+      id: String(row.id),
+      action: row.action,
+      actorId: row.actorId ?? null,
+      resourceType: row.resourceType ?? null,
+      resourceId: row.resourceId ?? null,
+      complianceDomain: row.complianceDomain ?? null,
+      ipAddress: row.ipAddress ?? null,
+      createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
+      metadata: maskSensitiveValues((row as any).metadata ?? null),
+    }));
+
+    const generatedAt = new Date().toISOString();
+    const exportId = createHash('sha256')
+      .update(`${requestedBy}:${generatedAt}:${records.length}`)
+      .digest('hex')
+      .slice(0, 32);
+
+    const manifestBase = {
+      exportId,
+      generatedAt,
+      generatedBy: requestedBy,
+      filters: {
+        startDate: filters.startDate,
+        endDate: filters.endDate,
+        accountId: filters.accountId,
+        action: filters.action,
+        actorId: filters.actorId,
+      },
+      recordCount: records.length,
+      algorithm: 'sha256' as const,
+      maskingApplied: true,
+      encryptionApplied: false,
+    };
+
+    const sha256 = createHash('sha256')
+      .update(canonicalJson({ manifest: manifestBase, records }))
+      .digest('hex');
+
+    const manifest: AuditExportManifest = { ...manifestBase, sha256 };
+
+    await this.logEvent({
+      action: 'audit.export.generated',
+      actorId: requestedBy,
+      resourceType: 'audit_export',
+      resourceId: exportId,
+      metadata: {
+        exportId,
+        recordCount: records.length,
+        sha256,
+        filters: manifest.filters,
+      },
+    } as Partial<SystemAuditLog>);
+
+    return { manifest, records };
+  }
+
+  /**
+   * Authorize and audit a download of a previously generated export package.
+   * Verifies the manifest hash before returning the package.
+   */
+  async authorizeExportDownload(
+    pkg: AuditExportPackage,
+    requestedBy: string,
+    allowed: boolean,
+  ): Promise<AuditExportPackage> {
+    if (!requestedBy) {
+      throw new BadRequestException('An authorized requester is required.');
+    }
+    if (!allowed) {
+      await this.logEvent({
+        action: 'audit.export.download_denied',
+        actorId: requestedBy,
+        resourceType: 'audit_export',
+        resourceId: pkg?.manifest?.exportId,
+        metadata: { exportId: pkg?.manifest?.exportId },
+      } as Partial<SystemAuditLog>);
+      throw new BadRequestException('Export download is not authorized.');
+    }
+
+    const { sha256, ...manifestBase } = pkg.manifest;
+    const expected = createHash('sha256')
+      .update(canonicalJson({ manifest: manifestBase, records: pkg.records }))
+      .digest('hex');
+    if (expected !== sha256) {
+      await this.logEvent({
+        action: 'audit.export.download_tampered',
+        actorId: requestedBy,
+        resourceType: 'audit_export',
+        resourceId: pkg.manifest.exportId,
+        metadata: { exportId: pkg.manifest.exportId, expected, actual: sha256 },
+      } as Partial<SystemAuditLog>);
+      throw new BadRequestException('Export manifest hash verification failed.');
+    }
+
+    await this.logEvent({
+      action: 'audit.export.downloaded',
+      actorId: requestedBy,
+      resourceType: 'audit_export',
+      resourceId: pkg.manifest.exportId,
+      metadata: {
+        exportId: pkg.manifest.exportId,
+        recordCount: pkg.records.length,
+        sha256,
+      },
+    } as Partial<SystemAuditLog>);
+
+    return pkg;
   }
 }

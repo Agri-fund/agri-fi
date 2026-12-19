@@ -15,6 +15,8 @@ import {
   Investment,
   InvestmentStatus,
 } from '../investments/entities/investment.entity';
+import { TreasuryAccountRole } from '../treasury/entities/treasury-account.entity';
+import { TreasuryBalanceAlertService } from '../treasury/treasury-balance-alert.service';
 
 /** Matches DEAL-{dealId}-INV-{investmentId} */
 const MEMO_PATTERN =
@@ -95,6 +97,7 @@ export class StellarMonitorService implements OnModuleInit, OnModuleDestroy {
     @InjectRepository(Investment)
     private readonly investmentRepo: Repository<Investment>,
     private readonly stellarService: StellarService,
+    private readonly treasuryAlertService: TreasuryBalanceAlertService,
   ) {
     this.logger.setContext(StellarMonitorService.name);
     const horizonUrl = this.config.get<string>(
@@ -781,6 +784,46 @@ export class StellarMonitorService implements OnModuleInit, OnModuleDestroy {
       );
       // Also update last alert time even if webhook isn't configured so we don't spam the logs
       this.lastAlertTime = now;
+    }
+  }
+
+  // ── Treasury balance forecasting & alerting (#1550) ───────────────────────
+
+  /**
+   * Evaluates treasury account balance forecasts every 15 minutes.
+   *
+   * Forecasts include pending settlements and scheduled payouts, apply
+   * per-currency/per-account warning thresholds, and emit masked alerts
+   * containing the account role and projected shortfall.  Provider (Horizon)
+   * failures are logged and swallowed so the monitor keeps running.
+   */
+  @Cron(CronExpression.EVERY_15_MINUTES)
+  async evaluateTreasuryBalanceForecasts(): Promise<void> {
+    try {
+      await this.treasuryAlertService.evaluateAllAccounts();
+    } catch (error: any) {
+      this.logger.error(
+        { error: error?.message },
+        'Treasury balance forecast evaluation failed — will retry on next cycle',
+      );
+    }
+  }
+
+  /**
+   * Triggers an immediate forecast evaluation for a single treasury account.
+   * Used by ops tooling and tests; degrades gracefully on provider failures.
+   */
+  async evaluateTreasuryAccountForecast(
+    accountId: string,
+    role: TreasuryAccountRole,
+  ): Promise<void> {
+    try {
+      await this.treasuryAlertService.evaluateAccount(accountId, role);
+    } catch (error: any) {
+      this.logger.warn(
+        { error: error?.message },
+        'Treasury balance forecast evaluation failed for account',
+      );
     }
   }
 
