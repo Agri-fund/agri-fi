@@ -18,20 +18,12 @@ export type UserRole =
   | 'admin'
   | 'compliance_officer';
 export type KycStatus =
-  | 'pending'
-  | 'verified'
-  | 'rejected'
-  | 'expired'
-  | 'EDD_REQUIRED';
+  'pending' | 'verified' | 'rejected' | 'expired' | 'EDD_REQUIRED';
 
 // #902 — Investor accreditation tiers
 export type AccreditationTier = 'retail' | 'accredited' | 'institutional';
 export type AccreditationStatus =
-  | 'none'
-  | 'pending'
-  | 'approved'
-  | 'rejected'
-  | 'expired';
+  'none' | 'pending' | 'approved' | 'rejected' | 'expired';
 
 /** Ordered tier values for comparison (higher index = higher tier). */
 export const TIER_ORDER: AccreditationTier[] = [
@@ -201,6 +193,14 @@ export class User {
     example: false,
   })
   isCompany: boolean;
+
+  @Column({ name: 'company_id', type: 'uuid', nullable: true })
+  @ApiProperty({
+    description: 'Tenant / company UUID for multi-tenant isolation',
+    nullable: true,
+    required: false,
+  })
+  companyId?: string | null;
 
   @Column({
     name: 'company_details',

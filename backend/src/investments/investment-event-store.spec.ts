@@ -1,22 +1,25 @@
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { InvestmentEventStore } from './investment-event-store.service';
 import { InvestmentEvent } from './entities/investment-event.entity';
 import { InvestmentStatus } from './entities/investment.entity';
 
-describe('InvestmentEventStore', () => {
+describe('InvestmentEventStore (#1501)', () => {
   let store: InvestmentEventStore;
   let eventRepo: any;
 
   beforeEach(async () => {
+    let seqId = 0;
     eventRepo = {
       create: jest.fn((dto) => ({
-        id: 'evt-1',
+        id: `evt-${++seqId}`,
         ...dto,
         occurredAt: new Date(),
       })),
       save: jest.fn((evt) => Promise.resolve(evt)),
-      find: jest.fn(),
+      find: jest.fn().mockResolvedValue([]),
+      findOne: jest.fn().mockResolvedValue(null),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -34,32 +37,65 @@ describe('InvestmentEventStore', () => {
   });
 
   describe('append', () => {
-    it('should save an immutable event to the log', async () => {
-      const result = await store.append(
+    it('should assign monotonic sequenceNumber and causationId when appending events', async () => {
+      const first = await store.append(
         'inv-123',
         'InvestmentCreated',
         { amountUsd: 1000 },
         'actor-1',
       );
 
-      expect(eventRepo.create).toHaveBeenCalledWith({
+      expect(first.sequenceNumber).toBe(1);
+      expect(first.causationId).toBeNull();
+
+      eventRepo.find.mockResolvedValue([first]);
+      const second = await store.append(
+        'inv-123',
+        'InvestmentActivated',
+        {},
+        'actor-1',
+      );
+
+      expect(second.sequenceNumber).toBe(2);
+      expect(second.causationId).toBe(first.id);
+    });
+
+    it('should remain idempotent when appending a duplicate idempotencyKey', async () => {
+      const existing = {
+        id: 'evt-existing',
         investmentId: 'inv-123',
-        eventType: 'InvestmentCreated',
-        payload: { amountUsd: 1000 },
+        eventType: 'InvestmentActivated',
+        sequenceNumber: 2,
+        causationId: 'evt-1',
+        idempotencyKey: 'key-activate-1',
+        payload: {},
         actorId: 'actor-1',
-      });
-      expect(eventRepo.save).toHaveBeenCalled();
-      expect(result.eventType).toBe('InvestmentCreated');
+        occurredAt: new Date(),
+      };
+      eventRepo.findOne.mockResolvedValue(existing);
+
+      const result = await store.append(
+        'inv-123',
+        'InvestmentActivated',
+        {},
+        'actor-1',
+        { idempotencyKey: 'key-activate-1' },
+      );
+
+      expect(result).toBe(existing);
+      expect(eventRepo.save).not.toHaveBeenCalled();
     });
   });
 
   describe('getEvents', () => {
-    it('should return chronological events for an investment', async () => {
+    it('should query events ordered by sequenceNumber and occurredAt', async () => {
       const mockEvents = [
         {
           id: 'evt-1',
           investmentId: 'inv-123',
           eventType: 'InvestmentCreated',
+          sequenceNumber: 1,
+          causationId: null,
           occurredAt: new Date(),
         },
       ];
@@ -70,69 +106,219 @@ describe('InvestmentEventStore', () => {
       expect(events).toEqual(mockEvents);
       expect(eventRepo.find).toHaveBeenCalledWith({
         where: { investmentId: 'inv-123' },
-        order: { occurredAt: 'ASC' },
+        order: { sequenceNumber: 'ASC', occurredAt: 'ASC' },
       });
     });
   });
 
-  describe('rebuildStateFromEvents', () => {
-    it('should replay historical events to derive state projection', async () => {
-      const now = new Date();
-      const mockEvents = [
+  describe('rebuildStateFromEvents & replay ordering', () => {
+    it('should restore canonical order via sequenceNumber even when events arrive scrambled with inverted timestamps', async () => {
+      const t = (ms: number) => new Date(1_750_000_000_000 + ms);
+      // Arrived completely out of order and with inverted occurredAt timestamps
+      const scrambled = [
         {
-          id: 'evt-1',
+          id: 'evt-4',
           investmentId: 'inv-123',
-          eventType: 'InvestmentCreated',
-          occurredAt: now,
+          eventType: 'InvestmentCompleted',
+          sequenceNumber: 4,
+          causationId: 'evt-3',
+          occurredAt: t(100),
         },
         {
           id: 'evt-2',
           investmentId: 'inv-123',
           eventType: 'InvestmentActivated',
-          occurredAt: now,
+          sequenceNumber: 2,
+          causationId: 'evt-1',
+          occurredAt: t(300),
         },
         {
           id: 'evt-3',
           investmentId: 'inv-123',
           eventType: 'InvestmentReleaseStarted',
-          occurredAt: now,
+          sequenceNumber: 3,
+          causationId: 'evt-2',
+          occurredAt: t(200),
         },
         {
-          id: 'evt-4',
+          id: 'evt-1',
           investmentId: 'inv-123',
-          eventType: 'InvestmentCompleted',
-          occurredAt: now,
+          eventType: 'InvestmentCreated',
+          sequenceNumber: 1,
+          causationId: null,
+          occurredAt: t(400),
         },
       ];
-      eventRepo.find.mockResolvedValue(mockEvents);
+      eventRepo.find.mockResolvedValue(scrambled);
 
       const projection = await store.rebuildStateFromEvents('inv-123');
 
       expect(projection.investmentId).toBe('inv-123');
       expect(projection.status).toBe(InvestmentStatus.COMPLETED);
       expect(projection.eventCount).toBe(4);
+      expect(projection.appliedCount).toBe(4);
+      expect(projection.deferredEvents).toHaveLength(0);
+      expect(projection.lastSequenceNumber).toBe(4);
+      expect(projection.lastEventId).toBe('evt-4');
     });
 
-    it('should project CANCELLED state when cancelled by user', async () => {
-      const mockEvents = [
+    it('should restore order via causationId chain when sequenceNumber is not populated', async () => {
+      const now = new Date();
+      const causationOnly = [
+        {
+          id: 'evt-3',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentCompleted',
+          sequenceNumber: 0,
+          causationId: 'evt-2',
+          occurredAt: now,
+        },
+        {
+          id: 'evt-2',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentActivated',
+          sequenceNumber: 0,
+          causationId: 'evt-1',
+          occurredAt: now,
+        },
         {
           id: 'evt-1',
           investmentId: 'inv-123',
           eventType: 'InvestmentCreated',
-          occurredAt: new Date(),
+          sequenceNumber: 0,
+          causationId: null,
+          occurredAt: now,
+        },
+      ];
+      eventRepo.find.mockResolvedValue(causationOnly);
+
+      const projection = await store.rebuildStateFromEvents('inv-123');
+
+      expect(projection.status).toBe(InvestmentStatus.COMPLETED);
+      expect(projection.appliedCount).toBe(3);
+      expect(projection.deferredEvents).toHaveLength(0);
+    });
+
+    it('should deduplicate duplicate event deliveries by id and idempotencyKey idempotently', async () => {
+      const now = new Date();
+      const withDuplicates = [
+        {
+          id: 'evt-1',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentCreated',
+          sequenceNumber: 1,
+          causationId: null,
+          idempotencyKey: 'create-1',
+          occurredAt: now,
+        },
+        {
+          id: 'evt-1',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentCreated',
+          sequenceNumber: 1,
+          causationId: null,
+          idempotencyKey: 'create-1',
+          occurredAt: now,
+        },
+        {
+          id: 'evt-2',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentActivated',
+          sequenceNumber: 2,
+          causationId: 'evt-1',
+          idempotencyKey: 'activate-1',
+          occurredAt: now,
+        },
+        {
+          id: 'evt-2-redelivered',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentActivated',
+          sequenceNumber: 2,
+          causationId: 'evt-1',
+          idempotencyKey: 'activate-1',
+          occurredAt: now,
+        },
+      ];
+      eventRepo.find.mockResolvedValue(withDuplicates);
+
+      const projection = await store.rebuildStateFromEvents('inv-123');
+
+      expect(projection.status).toBe(InvestmentStatus.ACTIVE);
+      expect(projection.eventCount).toBe(2);
+      expect(projection.appliedCount).toBe(2);
+      expect(projection.duplicatesSkipped).toBe(2);
+    });
+
+    it('should safely retain out-of-order events whose prerequisite transition is missing (and reject in strict mode)', async () => {
+      const now = new Date();
+      // InvestmentCompleted arrived before InvestmentActivated!
+      const missingPrerequisite = [
+        {
+          id: 'evt-1',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentCreated',
+          sequenceNumber: 1,
+          causationId: null,
+          occurredAt: now,
+        },
+        {
+          id: 'evt-3',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentCompleted',
+          sequenceNumber: 3,
+          causationId: 'evt-2',
+          occurredAt: now,
+        },
+      ];
+      eventRepo.find.mockResolvedValue(missingPrerequisite);
+
+      const projection = await store.rebuildStateFromEvents('inv-123');
+      expect(projection.status).toBe(InvestmentStatus.PENDING);
+      expect(projection.appliedCount).toBe(1);
+      expect(projection.deferredEvents).toHaveLength(1);
+      expect(projection.deferredEvents[0].id).toBe('evt-3');
+
+      await expect(
+        store.rebuildStateFromEvents('inv-123', { strict: true }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should reject transitions after a terminal CANCELLED state', async () => {
+      const now = new Date();
+      const invalidAfterTerminal = [
+        {
+          id: 'evt-1',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentCreated',
+          sequenceNumber: 1,
+          causationId: null,
+          occurredAt: now,
         },
         {
           id: 'evt-2',
           investmentId: 'inv-123',
           eventType: 'InvestmentCancelledByUser',
-          occurredAt: new Date(),
+          sequenceNumber: 2,
+          causationId: 'evt-1',
+          occurredAt: now,
+        },
+        {
+          id: 'evt-3',
+          investmentId: 'inv-123',
+          eventType: 'InvestmentActivated',
+          sequenceNumber: 3,
+          causationId: 'evt-2',
+          occurredAt: now,
         },
       ];
-      eventRepo.find.mockResolvedValue(mockEvents);
+      eventRepo.find.mockResolvedValue(invalidAfterTerminal);
 
       const projection = await store.rebuildStateFromEvents('inv-123');
-
       expect(projection.status).toBe(InvestmentStatus.CANCELLED);
+      expect(projection.deferredEvents).toHaveLength(1);
+      expect(projection.deferredEvents[0].eventType).toBe(
+        'InvestmentActivated',
+      );
     });
   });
 });

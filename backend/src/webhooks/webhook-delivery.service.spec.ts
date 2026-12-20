@@ -57,14 +57,11 @@ describe('WebhookDeliveryService', () => {
 
     expect(d.status).toBe('delivered');
     expect(d.attempts).toHaveLength(1);
-    expect(post).toHaveBeenCalledWith(
-      sub.url,
-      '{"a":1}',
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          'x-webhook-signature': svc.sign('{"a":1}', 'sec'),
-        }),
-      }),
+    const callHeaders = (post.mock.calls[0] as unknown as any[])[2].headers;
+    expect(callHeaders['x-webhook-timestamp']).toMatch(/^\d+$/);
+    expect(callHeaders['x-webhook-id']).toBe('d1');
+    expect(callHeaders['x-webhook-signature']).toBe(
+      svc.sign('{"a":1}', 'sec', callHeaders['x-webhook-timestamp']),
     );
   });
 

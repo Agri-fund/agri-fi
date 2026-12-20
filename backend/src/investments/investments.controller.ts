@@ -4,6 +4,7 @@ import {
   Get,
   Patch,
   Put,
+  Delete,
   Param,
   Body,
   UseGuards,
@@ -471,7 +472,8 @@ export class InvestmentsController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({
     status: 403,
-    description: 'Forbidden — investor role required and must own the investment',
+    description:
+      'Forbidden — investor role required and must own the investment',
   })
   @ApiResponse({ status: 404, description: 'Investment not found' })
   @ApiResponse({
@@ -637,7 +639,7 @@ export class InvestmentsController {
    */
   @Get('tax-report')
   @ApiOperation({
-    summary: 'Export investor tax report for a financial year (#850)',
+    summary: 'Export investor tax report for a financial year (#850, #1500)',
   })
   @ApiQuery({ name: 'year', required: true, example: 2025 })
   @ApiQuery({
@@ -651,27 +653,89 @@ export class InvestmentsController {
   @UseGuards(KycGuard, RolesGuard)
   @Roles('investor')
   async taxReport(
-    @Request() req: { user: { id: string } },
+    @Request() req: { user: { id: string; role?: string; companyId?: string } },
     @Query() query: TaxReportQueryDto,
     @Res() res: Response,
   ) {
-    const report = await this.taxReportService.buildReportData(
-      req.user.id,
-      query.year,
-    );
     const format = query.format ?? TaxReportFormat.CSV;
 
     if (format === TaxReportFormat.CSV) {
-      const csv = this.taxReportService.toCsv(report);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="tax-report-${query.year}.csv"`,
       );
-      return res.send('﻿' + csv); // BOM for Excel compatibility
+
+      if (typeof this.taxReportService.streamCsvToWritable === 'function') {
+        const abortController = new AbortController();
+        res.on?.('close', () => {
+          if (!res.writableEnded) {
+            abortController.abort();
+          }
+        });
+        await this.taxReportService.streamCsvToWritable(
+          req.user.id,
+          query.year,
+          res,
+          { signal: abortController.signal },
+        );
+        return res.end();
+      }
+
+      const report = await this.taxReportService.buildReportData(
+        req.user.id,
+        query.year,
+      );
+      const csv = this.taxReportService.toCsv(report);
+      return res.send('\uFEFF' + csv); // BOM for Excel compatibility
     }
 
     return this.sendTaxStatement(req.user.id, query.year, res);
+  }
+
+  /**
+   * Issue #1500 — Observable progress and failure state for streaming exports.
+   */
+  @Get('exports/:exportId/status')
+  @ApiOperation({
+    summary:
+      'Get progress or failure status of a streaming financial export (#1500)',
+  })
+  @ApiParam({ name: 'exportId', description: 'Export job UUID' })
+  @ApiResponse({ status: 200, description: 'Export job status' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Export job not found' })
+  getExportStatus(
+    @Request() req: { user: { id: string; role: string } },
+    @Param('exportId') exportId: string,
+  ) {
+    return this.taxReportService.getExportStatus(
+      exportId,
+      req.user.id,
+      req.user.role,
+    );
+  }
+
+  /**
+   * Issue #1500 — Abort an export and immediately clean up temporary resources.
+   */
+  @Delete('exports/:exportId')
+  @ApiOperation({
+    summary: 'Abort an export and clean up temporary resources (#1500)',
+  })
+  @ApiParam({ name: 'exportId', description: 'Export job UUID' })
+  @ApiResponse({ status: 200, description: 'Export aborted and cleaned up' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Export job not found' })
+  abortExport(
+    @Request() req: { user: { id: string; role: string } },
+    @Param('exportId') exportId: string,
+  ) {
+    return this.taxReportService.abortExport(
+      exportId,
+      req.user.id,
+      req.user.role,
+    );
   }
 
   /**
@@ -851,7 +915,8 @@ export class InvestmentsController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({
     status: 403,
-    description: 'Forbidden - investor role required and must own the disbursement',
+    description:
+      'Forbidden - investor role required and must own the disbursement',
   })
   @ApiResponse({ status: 404, description: 'Payment distribution not found' })
   @UseGuards(RolesGuard)
@@ -867,7 +932,10 @@ export class InvestmentsController {
       req.user.id,
     );
 
-    const pdfBuffer = this.invoiceService.generateInvoicePdf(invoiceData, locale);
+    const pdfBuffer = this.invoiceService.generateInvoicePdf(
+      invoiceData,
+      locale,
+    );
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
