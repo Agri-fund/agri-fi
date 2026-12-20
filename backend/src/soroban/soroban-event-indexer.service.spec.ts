@@ -504,10 +504,9 @@ describe('SorobanEventIndexer', () => {
         { status: 'funded' },
         { status: 'funded' },
       ]);
-      expect(dealRepo.update.mock.calls.map((call: any[]) => call[0].id)).toEqual([
-        'deal-a',
-        'deal-b',
-      ]);
+      expect(
+        dealRepo.update.mock.calls.map((call: any[]) => call[0].id),
+      ).toEqual(['deal-a', 'deal-b']);
       expect((service as any).lastLedger).toBe(111);
       expect(service.getStatus().replayMetrics.duplicatesSkipped).toBe(1);
     });
@@ -536,8 +535,16 @@ describe('SorobanEventIndexer', () => {
       const rpcServer = {
         getEvents: jest
           .fn()
-          .mockResolvedValueOnce({ events: firstPage, latestLedger: 125, cursor: 'cursor-1' })
-          .mockResolvedValueOnce({ events: secondPage, latestLedger: 125, cursor: 'cursor-2' }),
+          .mockResolvedValueOnce({
+            events: firstPage,
+            latestLedger: 125,
+            cursor: 'cursor-1',
+          })
+          .mockResolvedValueOnce({
+            events: secondPage,
+            latestLedger: 125,
+            cursor: 'cursor-2',
+          }),
       };
       (service as any).rpcServer = rpcServer;
       (service as any).isRunning = true;
@@ -566,7 +573,10 @@ describe('SorobanEventIndexer', () => {
       (service as any).rpcServer = rpcServer;
       (service as any).isRunning = true;
       (service as any).lastLedger = 200;
-      dealRepo.findOne.mockResolvedValue({ id: 'deal-retry', status: 'funded' });
+      dealRepo.findOne.mockResolvedValue({
+        id: 'deal-retry',
+        status: 'funded',
+      });
       dealRepo.update.mockRejectedValueOnce(new Error('db down'));
 
       await (service as any).pollForEvents();

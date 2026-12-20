@@ -410,7 +410,7 @@ export class InvestmentsService {
     // Update total invested on the trade deal using confirmed investments sum
     const tradeDeal = investment.tradeDeal;
     let becameFunded = false;
-    let previousFundingPercent = this.fundingPercent(
+    const previousFundingPercent = this.fundingPercent(
       Number(tradeDeal.totalInvested ?? 0),
       Number(tradeDeal.totalValue),
     );

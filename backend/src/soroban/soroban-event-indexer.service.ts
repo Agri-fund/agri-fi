@@ -13,6 +13,7 @@
  */
 
 import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { PinoLogger } from 'nestjs-pino';
@@ -287,10 +288,7 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
       if (lastPersisted) {
         this.lastLedger = lastPersisted.ledger + 1;
       }
-      if (
-        result.paginationComplete &&
-        result.latestLedger >= this.lastLedger
-      ) {
+      if (result.paginationComplete && result.latestLedger >= this.lastLedger) {
         this.lastLedger = result.latestLedger + 1;
       }
     } catch (error) {
@@ -408,7 +406,8 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
 
     try {
       const contractName = Object.entries(this.contractAddresses).find(
-        ([, addr]) => addr && addr.toLowerCase() === event.contractId.toLowerCase(),
+        ([, addr]) =>
+          addr && addr.toLowerCase() === event.contractId.toLowerCase(),
       )?.[0];
 
       let persisted = true;
@@ -461,7 +460,9 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle FarmCampaign contract events
    */
-  private async handleFarmCampaignEvent(event: ContractEvent): Promise<boolean> {
+  private async handleFarmCampaignEvent(
+    event: ContractEvent,
+  ): Promise<boolean> {
     const { type, value, transactionHash } = event;
 
     switch (type) {
@@ -482,7 +483,9 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle MarketplaceSettlement contract events
    */
-  private async handleMarketplaceSettlementEvent(event: ContractEvent): Promise<boolean> {
+  private async handleMarketplaceSettlementEvent(
+    event: ContractEvent,
+  ): Promise<boolean> {
     const { type, value, transactionHash } = event;
 
     switch (type) {
@@ -499,7 +502,9 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle RevenueDistributor contract events
    */
-  private async handleRevenueDistributorEvent(event: ContractEvent): Promise<boolean> {
+  private async handleRevenueDistributorEvent(
+    event: ContractEvent,
+  ): Promise<boolean> {
     const { type, value, transactionHash } = event;
 
     switch (type) {
@@ -514,7 +519,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle milestone completion event
    */
-  private async handleMilestoneCompleted(data: any, txHash: string): Promise<boolean> {
+  private async handleMilestoneCompleted(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { dealId, milestoneIndex } = data;
 
@@ -563,7 +571,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle partial release event
    */
-  private async handlePartialRelease(data: any, txHash: string): Promise<boolean> {
+  private async handlePartialRelease(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { dealId, amountBps, amount } = data;
 
@@ -600,7 +611,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle funding received event
    */
-  private async handleFundingReceived(data: any, txHash: string): Promise<boolean> {
+  private async handleFundingReceived(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { dealId, investorId, amount } = data;
 
@@ -640,7 +654,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle campaign status change event
    */
-  private async handleCampaignStatusChanged(data: any, txHash: string): Promise<boolean> {
+  private async handleCampaignStatusChanged(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { dealId, newStatus } = data;
 
@@ -701,7 +718,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle settlement completed event
    */
-  private async handleSettlementCompleted(data: any, txHash: string): Promise<boolean> {
+  private async handleSettlementCompleted(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { dealId, settlementAmount } = data;
 
@@ -730,7 +750,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle trade settled event
    */
-  private async handleTradeSettled(data: any, txHash: string): Promise<boolean> {
+  private async handleTradeSettled(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { dealId } = data;
 
@@ -755,7 +778,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle revenue distributed event
    */
-  private async handleRevenueDistributed(data: any, txHash: string): Promise<boolean> {
+  private async handleRevenueDistributed(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { dealId, amount, distributionCount } = data;
 
@@ -785,7 +811,9 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Dispatches a standardized schema v1 event to its corresponding DB handler
    */
-  private async dispatchStandardizedEvent(event: StandardizedEventPayload): Promise<boolean> {
+  private async dispatchStandardizedEvent(
+    event: StandardizedEventPayload,
+  ): Promise<boolean> {
     const { schemaTopic, data, transactionHash } = event;
 
     switch (schemaTopic) {
@@ -829,13 +857,13 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle order created in marketplace settlement
    */
-  private async handleOrderCreated(data: any, txHash: string): Promise<boolean> {
+  private async handleOrderCreated(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { orderId, buyer, amount } = data;
-      await this.txLogRepo.update(
-        { txHash },
-        { status: TxStatus.SUCCESS },
-      );
+      await this.txLogRepo.update({ txHash }, { status: TxStatus.SUCCESS });
 
       this.queueService.emit('marketplace.order_created', {
         orderId,
@@ -844,10 +872,16 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         txHash,
         timestamp: new Date(),
       });
-      this.logger.info({ orderId, buyer, amount, txHash }, 'Marketplace order created on-chain');
+      this.logger.info(
+        { orderId, buyer, amount, txHash },
+        'Marketplace order created on-chain',
+      );
       return true;
     } catch (error) {
-      this.logger.error({ error, txHash }, 'Error handling order_created event');
+      this.logger.error(
+        { error, txHash },
+        'Error handling order_created event',
+      );
       return false;
     }
   }
@@ -855,10 +889,16 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle compliance halt in escrow contract
    */
-  private async handleComplianceHalt(data: any, txHash: string): Promise<boolean> {
+  private async handleComplianceHalt(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { flaggedAccount } = data;
-      this.logger.warn({ flaggedAccount, txHash }, 'Escrow compliance halt triggered on-chain');
+      this.logger.warn(
+        { flaggedAccount, txHash },
+        'Escrow compliance halt triggered on-chain',
+      );
       this.queueService.emit('escrow.compliance_halt', {
         flaggedAccount,
         txHash,
@@ -866,7 +906,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
       });
       return true;
     } catch (error) {
-      this.logger.error({ error, txHash }, 'Error handling compliance_halt event');
+      this.logger.error(
+        { error, txHash },
+        'Error handling compliance_halt event',
+      );
       return false;
     }
   }
@@ -878,7 +921,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
     try {
       const { contributor, investor, amount } = data;
       const recipient = contributor || investor;
-      this.logger.info({ recipient, amount, txHash }, 'Refund executed on-chain');
+      this.logger.info(
+        { recipient, amount, txHash },
+        'Refund executed on-chain',
+      );
       this.queueService.emit('deal.refunded', {
         recipient,
         amount,
@@ -895,11 +941,16 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Handle project factory campaign creation
    */
-  private async handleFactoryCampaignCreated(data: any, txHash: string): Promise<boolean> {
+  private async handleFactoryCampaignCreated(
+    data: any,
+    txHash: string,
+  ): Promise<boolean> {
     try {
       const { dealId, contractAddress } = data;
       if (dealId) {
-        await this.dealRepo.update({ id: dealId }, { onChainContractAddress: contractAddress } as any);
+        await this.dealRepo.update({ id: dealId }, {
+          onChainContractAddress: contractAddress,
+        } as any);
       }
       this.queueService.emit('campaign.deployed', {
         dealId,
@@ -907,10 +958,16 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         txHash,
         timestamp: new Date(),
       });
-      this.logger.info({ dealId, contractAddress, txHash }, 'Child campaign deployed by factory');
+      this.logger.info(
+        { dealId, contractAddress, txHash },
+        'Child campaign deployed by factory',
+      );
       return true;
     } catch (error) {
-      this.logger.error({ error, txHash }, 'Error handling factory campaign_created event');
+      this.logger.error(
+        { error, txHash },
+        'Error handling factory campaign_created event',
+      );
       return false;
     }
   }
@@ -934,7 +991,9 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private recordGaps(gaps: Array<{ fromLedger: number; toLedger: number }>): void {
+  private recordGaps(
+    gaps: Array<{ fromLedger: number; toLedger: number }>,
+  ): void {
     if (gaps.length === 0) return;
     this.gapRangesDetected += gaps.length;
     this.lastGapRange = gaps[gaps.length - 1];
@@ -1108,7 +1167,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
 
     while (currentLedger <= toLedger) {
       try {
-        const batchEndLedger = Math.min(currentLedger + batchSize - 1, toLedger);
+        const batchEndLedger = Math.min(
+          currentLedger + batchSize - 1,
+          toLedger,
+        );
         const eventsResponse = await (this.rpcServer as any).getEvents({
           startLedger: currentLedger,
           endLedger: batchEndLedger,
@@ -1153,10 +1215,7 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
    */
   private computeEventHash(event: ContractEvent): string {
     const hashInput = `${event.transactionHash}-${event.contractId}-${event.type}-${JSON.stringify(event.topic)}`;
-    return require('crypto')
-      .createHash('sha256')
-      .update(hashInput)
-      .digest('hex');
+    return createHash('sha256').update(hashInput).digest('hex');
   }
 
   /**

@@ -102,12 +102,8 @@ describe('KmsService scoped signing secrets (#1521)', () => {
     });
     const envelope = JSON.parse(encrypted);
 
-    expect(envelope.keyId).toBe(
-      'alias/agri-fi/testnet/tenant-tenant-a/issuer',
-    );
-    expect(envelope.scopeKey).toBe(
-      'signing/testnet/tenant/tenant-a/issuer',
-    );
+    expect(envelope.keyId).toBe('alias/agri-fi/testnet/tenant-tenant-a/issuer');
+    expect(envelope.scopeKey).toBe('signing/testnet/tenant/tenant-a/issuer');
     expect(envelope.encryptionContext).toEqual(
       expect.objectContaining({
         environment: 'testnet',
@@ -184,9 +180,9 @@ describe('KmsService scoped signing secrets (#1521)', () => {
     await expect(
       service.decryptSigningSecret(oldEnvelope, scope),
     ).resolves.toBe('S_ROTATE');
-    await expect(
-      service.decryptSigningSecret(rotated, scope),
-    ).resolves.toBe('S_ROTATE');
+    await expect(service.decryptSigningSecret(rotated, scope)).resolves.toBe(
+      'S_ROTATE',
+    );
     expect(auditService.logEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'kms.signing_secret.rotate',

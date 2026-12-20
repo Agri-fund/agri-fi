@@ -83,9 +83,7 @@ export class TokenService {
 
   async blocklistToken(token: string): Promise<void> {
     const decoded = this.jwtService.decode(token) as
-      | { exp?: number }
-      | string
-      | null;
+      { exp?: number } | string | null;
     const exp =
       typeof decoded === 'object' && decoded ? decoded.exp : undefined;
     if (!exp) return;

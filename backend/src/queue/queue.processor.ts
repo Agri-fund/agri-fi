@@ -9,7 +9,10 @@ import { StellarService } from '../stellar/stellar.service';
 import { SorobanService } from '../soroban/soroban.service';
 import { TradeDealsService } from '../trade-deals/trade-deals.service';
 import { TradeDeal } from '../trade-deals/entities/trade-deal.entity';
-import { Investment, InvestmentStatus } from '../investments/entities/investment.entity';
+import {
+  Investment,
+  InvestmentStatus,
+} from '../investments/entities/investment.entity';
 import { User } from '../auth/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationDeduplicationService } from '../notifications/notification-deduplication.service';
@@ -24,12 +27,10 @@ import {
   DealCleanupPayload,
   ReconcileEscrowPayload,
   BasePayload,
-  QueueService,
 } from './queue.service';
 import {
   DEFAULT_QUEUE_MAX_RETRIES,
   computeQueueRetrySchedule,
-  getExponentialBackoffDelayMs,
   getDeliveryAttempt,
   resolveQueueRetryConfig,
 } from './retry-policy';
@@ -363,12 +364,11 @@ export class QueueProcessor implements OnApplicationShutdown {
       );
 
       // Encrypt the issuer secret
-      const encryptedIssuerSecret =
-        await this.stellarService.encryptDealSecret(
-          result.issuerSecret,
-          'issuer',
-          data.dealId,
-        );
+      const encryptedIssuerSecret = await this.stellarService.encryptDealSecret(
+        result.issuerSecret,
+        'issuer',
+        data.dealId,
+      );
       if (encryptedIssuerSecret === result.issuerSecret) {
         throw new Error('Issuer secret encryption failed');
       }
@@ -831,7 +831,10 @@ export class QueueProcessor implements OnApplicationShutdown {
       // ── Push channel fan-out (#1015) ──────────────────────────────────────
       if (data.userId) {
         let pushPayload: any = null;
-        if (data.type === 'deal_completed' || data.type === 'payment_distributed') {
+        if (
+          data.type === 'deal_completed' ||
+          data.type === 'payment_distributed'
+        ) {
           const commodity = data.dealDetails?.commodity ?? 'Trade Deal';
           pushPayload = {
             eventType: 'escrow.released',
@@ -840,7 +843,10 @@ export class QueueProcessor implements OnApplicationShutdown {
             url: data.dealId ? `/marketplace/${data.dealId}` : '/dashboard',
             data: { dealId: data.dealId, ...data.dealDetails },
           };
-        } else if (data.type === 'kyc_verified' || data.type === 'kyc_approved') {
+        } else if (
+          data.type === 'kyc_verified' ||
+          data.type === 'kyc_approved'
+        ) {
           pushPayload = {
             eventType: 'kyc.approved',
             title: 'KYC Verification Approved',
@@ -1161,25 +1167,32 @@ export class QueueProcessor implements OnApplicationShutdown {
       });
 
       // Send completion notifications via queue
-      await this.notificationsService.sendEmail(
-        deal.farmer?.email ?? '',
-        `Deal Completed: ${deal.commodity}`,
-        `Your deal for ${deal.commodity} (ID: ${data.dealId}) has been completed and escrow released.`,
-        `<h3>Deal Completed</h3><p>Your deal for <strong>${deal.commodity}</strong> (ID: ${data.dealId}) has been completed and funds disbursed.</p>`,
-      ).catch((err: any) =>
-        this.logger.warn({ err: err.message }, 'Failed to notify farmer'),
-      );
+      await this.notificationsService
+        .sendEmail(
+          deal.farmer?.email ?? '',
+          `Deal Completed: ${deal.commodity}`,
+          `Your deal for ${deal.commodity} (ID: ${data.dealId}) has been completed and escrow released.`,
+          `<h3>Deal Completed</h3><p>Your deal for <strong>${deal.commodity}</strong> (ID: ${data.dealId}) has been completed and funds disbursed.</p>`,
+        )
+        .catch((err: any) =>
+          this.logger.warn({ err: err.message }, 'Failed to notify farmer'),
+        );
 
       for (const inv of investments) {
         if (inv.investor?.email) {
-          await this.notificationsService.sendEmail(
-            inv.investor.email,
-            `Investment Completed: ${deal.commodity}`,
-            `Your investment in deal ${data.dealId} (${deal.commodity}) has been completed.`,
-            `<h3>Investment Completed</h3><p>Your investment in <strong>${deal.commodity}</strong> (Deal ID: ${data.dealId}) has been completed.</p>`,
-          ).catch((err: any) =>
-            this.logger.warn({ err: err.message, investorId: inv.investorId }, 'Failed to notify investor'),
-          );
+          await this.notificationsService
+            .sendEmail(
+              inv.investor.email,
+              `Investment Completed: ${deal.commodity}`,
+              `Your investment in deal ${data.dealId} (${deal.commodity}) has been completed.`,
+              `<h3>Investment Completed</h3><p>Your investment in <strong>${deal.commodity}</strong> (Deal ID: ${data.dealId}) has been completed.</p>`,
+            )
+            .catch((err: any) =>
+              this.logger.warn(
+                { err: err.message, investorId: inv.investorId },
+                'Failed to notify investor',
+              ),
+            );
         }
       }
 
@@ -1241,9 +1254,7 @@ export class QueueProcessor implements OnApplicationShutdown {
       new Date(deal.fundingDeadline ?? deal.deliveryDate).getTime() / 1000,
     );
     const fundingTargetStroops = BigInt(
-      Math.round(
-        Number(deal.minimumFundingTarget ?? deal.totalValue) * 1e7,
-      ),
+      Math.round(Number(deal.minimumFundingTarget ?? deal.totalValue) * 1e7),
     );
 
     const txHash = await this.sorobanService.initializeCampaign(

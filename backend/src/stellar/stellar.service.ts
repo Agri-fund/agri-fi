@@ -17,11 +17,7 @@ import {
   TransactionLog,
   TxStatus,
 } from '../database/entities/transaction-log.entity';
-import {
-  CursorPaginatedResult,
-  decodeCursor,
-  encodeCursor,
-} from '../common/pagination';
+import { CursorPaginatedResult } from '../common/pagination';
 import { applyCursorPagination } from '../common/cursor-pagination';
 import { KmsService } from '../kms/kms.service';
 import {
@@ -42,7 +38,6 @@ import { createAsset } from './utils/asset-helper';
 import {
   chunkOperations,
   MAX_OPERATIONS_PER_TX,
-  MAX_OPS_PER_ENVELOPE,
   DEFAULT_ESCROW_BATCH_SIZE,
   assertEnvelopeOpCountGuard,
   planTransactionBatches,
@@ -1246,12 +1241,8 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     // Convert to stroops using BigNumber (1 XLM = 10^7 stroops)
     const escrowReleaseService =
       this.escrowReleaseService ?? new EscrowReleaseService();
-    const {
-      totalStroopsBN,
-      platformStroops,
-      investorPoolStroops,
-      totalTokens,
-    } = escrowReleaseService.calculateReleasePlan(totalValue, investorShares);
+    const { platformStroops, investorPoolStroops, totalTokens } =
+      escrowReleaseService.calculateReleasePlan(totalValue, investorShares);
 
     // Pre-check which investors have a USDC trustline for claimable balance logic
     const trustlineResults = await Promise.allSettled(
@@ -2124,8 +2115,7 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     }
 
     // Build a single memo summarising the bulk (max 28 bytes)
-    txBuilder.addMemo(Memo.text(`bulk:${investments.length}deals`));
-    txBuilder; // 5 minutes for wallet signing
+    txBuilder.addMemo(Memo.text(`bulk:${investments.length}deals`)); // 5 minutes for wallet signing
 
     const tx = txBuilder.build();
 

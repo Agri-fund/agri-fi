@@ -12,7 +12,6 @@ import {
   Query,
   NotFoundException,
   BadRequestException,
-  Version,
   ParseIntPipe,
   DefaultValuePipe,
 } from '@nestjs/common';
@@ -55,8 +54,21 @@ import { AuditService } from '../audit/audit.service';
 import { KycService } from '../kyc/kyc.service';
 
 class UpdateUserRoleDto {
-  @IsIn(['farmer', 'trader', 'investor', 'company_admin', 'admin', 'compliance_officer'])
-  role: 'farmer' | 'trader' | 'investor' | 'company_admin' | 'admin' | 'compliance_officer';
+  @IsIn([
+    'farmer',
+    'trader',
+    'investor',
+    'company_admin',
+    'admin',
+    'compliance_officer',
+  ])
+  role:
+    | 'farmer'
+    | 'trader'
+    | 'investor'
+    | 'company_admin'
+    | 'admin'
+    | 'compliance_officer';
 
   @IsOptional()
   @IsString()

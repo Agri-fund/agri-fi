@@ -920,9 +920,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         sessionStartedAt,
         lifetimeSeconds: lifetime,
       });
-      throw new UnauthorizedException(
-        'Session expired. Please sign in again.',
-      );
+      throw new UnauthorizedException('Session expired. Please sign in again.');
     }
 
     if (
@@ -963,11 +961,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       await this.tokenService.markRefreshTokenRotated(payload);
     }
 
-    return this.issueTokenPair(
-      user,
-      familyId,
-      sessionStartedAt ?? now,
-    );
+    return this.issueTokenPair(user, familyId, sessionStartedAt ?? now);
   }
 
   // ── logout & token revocation ──────────────────────────────────────────────

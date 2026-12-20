@@ -580,9 +580,8 @@ export class EscrowService {
         tradeDealId,
       );
 
-      const txHash = await this.stellarService.migrateEscrowToMultisig(
-        escrowSecret,
-      );
+      const txHash =
+        await this.stellarService.migrateEscrowToMultisig(escrowSecret);
 
       migration.status = EscrowMigrationStatus.COMPLETED;
       migration.stellarTxHash = txHash;
