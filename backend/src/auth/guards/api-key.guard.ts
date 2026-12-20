@@ -1,88 +1,72 @@
 import {
-  Injectable,
   CanActivate,
   ExecutionContext,
-  UnauthorizedException,
   ForbiddenException,
-  SetMetadata,
+  Injectable,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-
-export const API_KEY_SCOPES_KEY = 'api_key_scopes';
-export const RequireApiKeyScopes = (...scopes: string[]) =>
-  SetMetadata(API_KEY_SCOPES_KEY, scopes);
-
-export interface ApiKeyPartner {
-  id: string;
-  partnerName: string;
-  scopes: string[];
-  ipWhitelist: string[];
-  expiresAt: Date;
-  status: 'active' | 'revoked' | 'expired';
-}
+import { ApiKeyService } from '../api-key.service';
+import { ApiKeyScope } from '../entities/api-key.entity';
+import { API_KEY_SCOPES_KEY } from '../decorators/api-key-scopes.decorator';
 
 @Injectable()
 export class ApiKeyGuard implements CanActivate {
-  constructor(private readonly reflector: Reflector) {}
+  constructor(
+    private readonly apiKeyService: ApiKeyService,
+    private readonly reflector: Reflector,
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
-    const apiKeyHeader = request.headers['x-api-key'] || request.headers['authorization'];
-
-    if (!apiKeyHeader) {
+    const header = request.headers['x-api-key'] ?? request.headers.authorization;
+    if (typeof header !== 'string' || !header) {
       throw new UnauthorizedException('API key is required');
     }
 
-    const rawKey = typeof apiKeyHeader === 'string' && apiKeyHeader.startsWith('Bearer ')
-      ? apiKeyHeader.slice(7)
-      : apiKeyHeader;
+    const rawKey = header.startsWith('Bearer ') ? header.slice(7).trim() : header;
+    const apiKey = await this.apiKeyService.validateKey(rawKey);
+    const requiredScopes =
+      this.reflector.getAllAndOverride<ApiKeyScope[]>(API_KEY_SCOPES_KEY, [
+        context.getHandler(),
+        context.getClass(),
+      ]) ?? [];
 
-    // Validate key prefix (e.g., agfi_live_* or agfi_test_*)
-    if (!rawKey.startsWith('agfi_live_') && !rawKey.startsWith('agfi_test_')) {
-      throw new UnauthorizedException('Invalid API key format');
+    if (
+      requiredScopes.length === 0 ||
+      !requiredScopes.every((scope) => apiKey.scopes.includes(scope))
+    ) {
+      throw new ForbiddenException('Insufficient API key permissions');
     }
 
-    // Mock partner record retrieved from database by key hash
-    const partner: ApiKeyPartner = {
-      id: 'partner-uuid-001',
-      partnerName: 'Integration Partner Bank',
-      scopes: ['deals:read', 'deals:write', 'investments:read', 'milestones:write', 'webhooks:manage'],
-      ipWhitelist: ['127.0.0.1', '::1'],
-      expiresAt: new Date(Date.now() + 86400000 * 365),
-      status: 'active',
-    };
-
-    if (partner.status !== 'active') {
-      throw new UnauthorizedException(`API key is ${partner.status}`);
+    const method = String(request.method ?? 'GET').toUpperCase();
+    const operation = ['GET', 'HEAD', 'OPTIONS'].includes(method)
+      ? 'read'
+      : 'write';
+    const mismatchedScope = requiredScopes.some((scope) => {
+      if (scope === 'webhook:manage') return false;
+      if (scope === 'read:usage') return operation !== 'read';
+      return !scope.startsWith(`${operation}:`);
+    });
+    if (mismatchedScope) {
+      throw new ForbiddenException(
+        `API key scope does not grant ${operation} access`,
+      );
     }
 
-    if (new Date() > partner.expiresAt) {
-      throw new UnauthorizedException('API key has expired');
+    const requestedResourceId =
+      request.params?.resourceId ?? request.params?.dealId ?? request.params?.id;
+    if (
+      typeof requestedResourceId === 'string' &&
+      !(apiKey.resourceIds ?? []).includes(requestedResourceId)
+    ) {
+      throw new ForbiddenException(
+        'API key does not grant access to this resource',
+      );
     }
 
-    // IP Whitelisting check
-    const clientIp = request.ip || request.connection?.remoteAddress;
-    if (partner.ipWhitelist.length > 0 && clientIp) {
-      const isAllowed = partner.ipWhitelist.includes(clientIp) || clientIp.includes('127.0.0.1');
-      if (!isAllowed) {
-        throw new ForbiddenException(`IP address ${clientIp} not in whitelist`);
-      }
-    }
-
-    // Scope-based permission enforcement
-    const requiredScopes = this.reflector.getAllAndOverride<string[]>(API_KEY_SCOPES_KEY, [
-      context.getHandler(),
-      context.getClass(),
-    ]);
-
-    if (requiredScopes && requiredScopes.length > 0) {
-      const hasAllScopes = requiredScopes.every((scope) => partner.scopes.includes(scope));
-      if (!hasAllScopes) {
-        throw new ForbiddenException('Insufficient API key permissions');
-      }
-    }
-
-    request.partner = partner;
+    request.apiKey = apiKey;
+    request.user = { id: apiKey.ownerId };
     return true;
   }
 }

@@ -38,6 +38,10 @@ import { BehavioralProfile } from '../database/entities/behavioral-profile.entit
 import { BehavioralRiskService } from './behavioral-risk.service';
 import { TokenModule } from './token.module';
 import { KycModule } from '../kyc/kyc.module';
+import { PasswordResetService } from './password-reset.service';
+import { ApiKey } from './entities/api-key.entity';
+import { ApiKeyController } from './api-key.controller';
+import { ApiKeyService } from './api-key.service';
 
 @Module({
   imports: [
@@ -52,6 +56,7 @@ import { KycModule } from '../kyc/kyc.module';
       BehavioralProfile,
       BiometricCredential,
       ReferralCode,
+      ApiKey,
     ]),
     ConfigModule,
     QueueModule,
@@ -74,9 +79,16 @@ import { KycModule } from '../kyc/kyc.module';
       }),
     }),
   ],
-  controllers: [AuthController, AdminController, BiometricController],
+  controllers: [
+    AuthController,
+    AdminController,
+    BiometricController,
+    ApiKeyController,
+  ],
   providers: [
     AuthService,
+    PasswordResetService,
+    ApiKeyService,
     BiometricService,
     JwtStrategy,
     GoogleStrategy,
@@ -93,6 +105,7 @@ import { KycModule } from '../kyc/kyc.module';
   ],
   exports: [
     AuthService,
+    ApiKeyService,
     BiometricService,
     JwtModule,
     TypeOrmModule,

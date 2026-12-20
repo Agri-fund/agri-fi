@@ -3,6 +3,7 @@ import { ApiKeyGuard } from '../common/guards';
 import { ApiKeyThrottlerGuard } from '../common/throttler/api-key-throttler.guard';
 import { ApiUsageService } from './api-usage.service';
 import { ApiUsageInterceptor } from './api-usage.interceptor';
+import { RequireApiKeyScopes } from '../auth/decorators/api-key-scopes.decorator';
 
 @UseGuards(ApiKeyGuard, ApiKeyThrottlerGuard)
 @UseInterceptors(ApiUsageInterceptor)
@@ -11,11 +12,13 @@ export class ApiUsageController {
   constructor(private readonly usageService: ApiUsageService) {}
 
   @Get()
+  @RequireApiKeyScopes('read:usage')
   getUsage(@Req() request: { apiKey: { ownerId: string } }) {
     return this.usageService.getUsage(request.apiKey.ownerId);
   }
 
   @Get('monthly')
+  @RequireApiKeyScopes('read:usage')
   getMonthlyStatement(
     @Req() request: { apiKey: { ownerId: string } },
     @Query('year') year: string,

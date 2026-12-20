@@ -11,6 +11,7 @@ import {
   HttpCode,
   HttpStatus,
   NotFoundException,
+  Req,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -53,7 +54,10 @@ export class PublicApiController {
   @ApiResponse({ status: 401, description: 'Missing or invalid API key' })
   @ApiResponse({ status: 403, description: 'API key lacks read:deals scope' })
   @ApiResponse({ status: 429, description: 'Rate limit exceeded (120 req/min)' })
-  async listDeals(@Query() query: PublicDealQueryDto) {
+  async listDeals(
+    @Query() query: PublicDealQueryDto,
+    @Req() request: { apiKey: { resourceIds: string[] } },
+  ) {
     const limit = query.limit || 20;
     const offset = query.offset || 0;
     const page = Math.floor(offset / limit) + 1;
@@ -65,14 +69,20 @@ export class PublicApiController {
       limit,
     });
 
+    const resourceIds = request.apiKey.resourceIds ?? [];
+    const data =
+      resourceIds.length === 0
+        ? []
+        : result.data.filter((deal) => resourceIds.includes(deal.id));
+
     return {
       object: 'list',
-      data: result.data,
+      data,
       pagination: {
-        total: result.total,
+        total: data.length,
         limit,
         offset,
-        hasMore: offset + limit < result.total,
+        hasMore: data.length === limit,
       },
     };
   }
@@ -95,7 +105,7 @@ export class PublicApiController {
   }
 
   @Post('webhooks')
-  @RequireApiKeyScopes('webhook:manage')
+  @RequireApiKeyScopes('write:webhooks')
   @ApiOperation({
     summary: 'Register partner webhook subscription',
     description: 'Subscribes an HTTPS webhook endpoint to platform events (deal.funded, milestone.completed, settlement.completed). Requires webhook:manage scope.',
@@ -120,27 +130,32 @@ export class PublicApiController {
   }
 
   @Get('webhooks')
-  @RequireApiKeyScopes('webhook:manage')
+  @RequireApiKeyScopes('read:webhooks')
   @ApiOperation({
     summary: 'List registered webhook subscriptions',
     description: 'Retrieves all active webhook subscriptions registered under this partner account.',
   })
   @ApiResponse({ status: 200, description: 'List of webhook subscriptions' })
-  async listWebhooks() {
+  async listWebhooks(
+    @Req() request: { apiKey: { resourceIds: string[] } },
+  ) {
     const subs = await this.webhooksService.findAllSubscriptions();
+    const resourceIds = request.apiKey.resourceIds ?? [];
     return {
       object: 'list',
-      data: subs.map((sub) => ({
+      data: subs
+        .filter((sub) => resourceIds.includes(sub.id))
+        .map((sub) => ({
         id: sub.id,
         url: sub.url,
         events: sub.events,
         isActive: sub.isActive,
-      })),
+        })),
     };
   }
 
   @Delete('webhooks/:id')
-  @RequireApiKeyScopes('webhook:manage')
+  @RequireApiKeyScopes('write:webhooks')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
     summary: 'Delete webhook subscription',

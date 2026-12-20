@@ -33,6 +33,11 @@ import { WalletDto } from './dto/wallet.dto';
 import { SubmitKycDto } from './dto/submit-kyc.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
+import {
+  CompletePasswordResetDto,
+  RequestPasswordResetDto,
+} from './dto/password-reset.dto';
+import { PasswordResetService } from './password-reset.service';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { Sep10ChallengeDto } from './dto/sep10-challenge.dto';
 import { Sep10ResponseDto } from './dto/sep10-response.dto';
@@ -55,7 +60,10 @@ interface GoogleAuthRequest extends ExpressRequest {
 @ApiTags('auth')
 @Controller({ path: 'auth', version: '1' })
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly passwordResetService: PasswordResetService,
+  ) {}
 
   @Post('register')
   @Throttle({ login: {} })
@@ -88,7 +96,31 @@ export class AuthController {
   verifyEmailChange(@Query('token') token: string) {
     return this.authService.verifyEmailChange(token);
   }
-=======
+
+  @Post('password-reset/request')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @Throttle({ password: {} })
+  @ApiOperation({
+    summary: 'Request a password reset link',
+    description:
+      'Always returns the same response for known and unknown email addresses.',
+  })
+  @ApiResponse({ status: 202, description: 'Reset request accepted' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
+  requestPasswordReset(@Body() dto: RequestPasswordResetDto) {
+    return this.passwordResetService.requestReset(dto.email);
+  }
+
+  @Post('password-reset/complete')
+  @Throttle({ password: {} })
+  @ApiOperation({ summary: 'Complete a password reset with a single-use token' })
+  @ApiResponse({ status: 200, description: 'Password reset successfully' })
+  @ApiResponse({ status: 400, description: 'Invalid, reused, or expired token' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
+  @HttpCode(HttpStatus.OK)
+  completePasswordReset(@Body() dto: CompletePasswordResetDto) {
+    return this.passwordResetService.completeReset(dto.token, dto.newPassword);
+  }
 
   @Post('login')
   @Throttle({ login: {} })
