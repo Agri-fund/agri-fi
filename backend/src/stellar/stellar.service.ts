@@ -996,6 +996,7 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     encryptedEscrowSecret?: string,
     assetCode?: string,
     tokenAmount?: number,
+    dealId?: string,
   ): Promise<string> {
     // Verify the payment asset is USDC (not XLM)
     const paymentAsset = this.usdcAsset;
@@ -1030,7 +1031,9 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
 
     // If escrow secret and asset info provided, transfer Trade_Tokens to investor
     if (encryptedEscrowSecret && assetCode && tokenAmount !== undefined) {
-      const escrowSecret = await this.decryptSecret(encryptedEscrowSecret);
+      const escrowSecret = dealId
+        ? await this.decryptDealSecret(encryptedEscrowSecret, 'escrow', dealId)
+        : await this.decryptSecret(encryptedEscrowSecret);
       await this.transferTradeTokens(
         escrowSecret,
         escrowPublicKey,
@@ -1096,11 +1099,50 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     return this.kmsService.encrypt(secret);
   }
 
-  /**
-   * Decrypts a secret key encrypted by encryptSecret().
-   */
+  /** Decrypts a secret key encrypted by encryptSecret(). */
   async decryptSecret(encryptedSecret: string): Promise<string> {
     return this.kmsService.decrypt(encryptedSecret);
+  }
+
+  private signingScope(
+    purpose: 'issuer' | 'escrow',
+    dealId: string,
+    tenantId?: string,
+  ) {
+    return {
+      environment:
+        this.config.get<string>('STELLAR_ENVIRONMENT') ??
+        this.config.get<string>('STELLAR_NETWORK', 'testnet'),
+      purpose,
+      dealId,
+      tenantId,
+    };
+  }
+
+  /** Encrypts an issuer/escrow signing secret in its environment+deal scope. */
+  async encryptDealSecret(
+    secret: string,
+    purpose: 'issuer' | 'escrow',
+    dealId: string,
+    tenantId?: string,
+  ): Promise<string> {
+    return this.kmsService.encryptSigningSecret(
+      secret,
+      this.signingScope(purpose, dealId, tenantId),
+    );
+  }
+
+  /** Decrypts an issuer/escrow signing secret only for its original scope. */
+  async decryptDealSecret(
+    encryptedSecret: string,
+    purpose: 'issuer' | 'escrow',
+    dealId: string,
+    tenantId?: string,
+  ): Promise<string> {
+    return this.kmsService.decryptSigningSecret(
+      encryptedSecret,
+      this.signingScope(purpose, dealId, tenantId),
+    );
   }
 
   /**

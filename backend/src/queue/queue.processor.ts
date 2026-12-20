@@ -350,8 +350,10 @@ export class QueueProcessor implements OnApplicationShutdown {
 
     try {
       // Call StellarService.issueTradeToken
-      const escrowSecretKey = await this.stellarService.decryptSecret(
+      const escrowSecretKey = await this.stellarService.decryptDealSecret(
         data.encryptedEscrowSecret,
+        'escrow',
+        data.dealId,
       );
       const result = await this.stellarService.issueTradeToken(
         data.tokenSymbol,
@@ -361,9 +363,12 @@ export class QueueProcessor implements OnApplicationShutdown {
       );
 
       // Encrypt the issuer secret
-      const encryptedIssuerSecret = await this.stellarService.encryptSecret(
-        result.issuerSecret,
-      );
+      const encryptedIssuerSecret =
+        await this.stellarService.encryptDealSecret(
+          result.issuerSecret,
+          'issuer',
+          data.dealId,
+        );
       if (encryptedIssuerSecret === result.issuerSecret) {
         throw new Error('Issuer secret encryption failed');
       }
@@ -506,8 +511,10 @@ export class QueueProcessor implements OnApplicationShutdown {
         const stellarTxId: string = result.hash;
 
         // Transfer Trade_Tokens from escrow account to investor wallet.
-        const escrowSecret = await this.stellarService.decryptSecret(
+        const escrowSecret = await this.stellarService.decryptDealSecret(
           data.encryptedEscrowSecret,
+          'escrow',
+          current.tradeDealId,
         );
         await this.stellarService.transferTradeTokens(
           escrowSecret,
@@ -1044,8 +1051,10 @@ export class QueueProcessor implements OnApplicationShutdown {
       // Cleanup escrow account
       if (deal.escrowPublicKey && deal.escrowSecretKey) {
         try {
-          const escrowSecret = await this.stellarService.decryptSecret(
+          const escrowSecret = await this.stellarService.decryptDealSecret(
             deal.escrowSecretKey,
+            'escrow',
+            data.tradeDealId,
           );
           await this.stellarService.closeAccount(
             deal.escrowPublicKey,
@@ -1063,8 +1072,10 @@ export class QueueProcessor implements OnApplicationShutdown {
       // Cleanup issuer account
       if (deal.issuerPublicKey && deal.issuerSecretKey) {
         try {
-          const issuerSecret = await this.stellarService.decryptSecret(
+          const issuerSecret = await this.stellarService.decryptDealSecret(
             deal.issuerSecretKey,
+            'issuer',
+            data.tradeDealId,
           );
           await this.stellarService.closeAccount(
             deal.issuerPublicKey,

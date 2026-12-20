@@ -20,6 +20,7 @@ import { QueueService } from '../queue/queue.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { OfacSanctionsCheckService } from './utils/ofac-sanctions-check';
 import { TokenBlocklistService } from './token-blocklist.service';
+import { TokenService } from './token.service';
 import { SecurityThreatService } from './security-threat.service';
 
 const mockUser = (): User => ({
@@ -106,6 +107,7 @@ describe('AuthService', () => {
         { provide: NotificationsService, useValue: notificationsService },
         { provide: OfacSanctionsCheckService, useValue: ofacSanctionsCheck },
         { provide: TokenBlocklistService, useValue: tokenBlocklistService },
+        TokenService,
         { provide: SecurityThreatService, useValue: securityThreat },
       ],
     }).compile();
@@ -569,6 +571,90 @@ describe('AuthService', () => {
 
       await expect(service.refresh('bad-token')).rejects.toThrow(
         'Invalid or expired refresh token.',
+      );
+    });
+
+    it('allows refresh just before the absolute lifetime ends', async () => {
+      const user = mockUser();
+      userRepo.findOne.mockResolvedValue(user);
+      configService.get.mockImplementation((key: string, def?: unknown) =>
+        key === 'SESSION_ABSOLUTE_LIFETIME_FARMER_SECONDS' ? '3600' : def,
+      );
+      const now = Math.floor(Date.now() / 1000);
+      jwtService.verify = jest.fn().mockReturnValue({
+        ...basePayload,
+        sessionStartedAt: now - 3599,
+        sessionLifetimeSeconds: 3600,
+      });
+
+      await expect(service.refresh('near-lifetime-token')).resolves.toBeDefined();
+      expect(tokenBlocklistService.revokeTokenFamily).not.toHaveBeenCalled();
+    });
+
+    it('rejects refresh beyond the absolute lifetime and audits the expiry', async () => {
+      const user = mockUser();
+      userRepo.findOne.mockResolvedValue(user);
+      const auditService = { logEvent: jest.fn().mockResolvedValue(undefined) };
+      (service as any).auditService = auditService;
+      configService.get.mockImplementation((key: string, def?: unknown) =>
+        key === 'SESSION_ABSOLUTE_LIFETIME_FARMER_SECONDS' ? '3600' : def,
+      );
+      const now = Math.floor(Date.now() / 1000);
+      jwtService.verify = jest.fn().mockReturnValue({
+        ...basePayload,
+        sessionStartedAt: now - 3601,
+        sessionLifetimeSeconds: 3600,
+      });
+
+      await expect(service.refresh('expired-session-token')).rejects.toThrow(
+        'Session expired',
+      );
+      expect(tokenBlocklistService.revokeTokenFamily).toHaveBeenCalledWith(
+        'family-1',
+        expect.any(Number),
+      );
+      expect(auditService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'auth.session.expired',
+          actorId: user.id,
+          metadata: expect.objectContaining({
+            reason: 'absolute_lifetime_exceeded',
+            lifetimeSeconds: 3600,
+          }),
+        }),
+      );
+    });
+
+    it('revokes refresh tokens issued under a different lifetime policy', async () => {
+      const user = mockUser();
+      userRepo.findOne.mockResolvedValue(user);
+      const auditService = { logEvent: jest.fn().mockResolvedValue(undefined) };
+      (service as any).auditService = auditService;
+      configService.get.mockImplementation((key: string, def?: unknown) =>
+        key === 'SESSION_ABSOLUTE_LIFETIME_FARMER_SECONDS' ? '1800' : def,
+      );
+      const now = Math.floor(Date.now() / 1000);
+      jwtService.verify = jest.fn().mockReturnValue({
+        ...basePayload,
+        sessionStartedAt: now - 60,
+        sessionLifetimeSeconds: 3600,
+      });
+
+      await expect(service.refresh('old-policy-token')).rejects.toThrow(
+        'Session lifetime policy changed',
+      );
+      expect(tokenBlocklistService.revokeTokenFamily).toHaveBeenCalledWith(
+        'family-1',
+        expect.any(Number),
+      );
+      expect(auditService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'auth.session.policy_changed',
+          metadata: expect.objectContaining({
+            previousLifetimeSeconds: 3600,
+            lifetimeSeconds: 1800,
+          }),
+        }),
       );
     });
   });

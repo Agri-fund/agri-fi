@@ -818,8 +818,11 @@ export class TradeDealsService {
         await this.stellarService.createEscrowAccount(dealId);
 
       // Encrypt the escrow secret
-      const encryptedEscrowSecret =
-        await this.stellarService.encryptSecret(escrowSecretKey);
+      const encryptedEscrowSecret = await this.stellarService.encryptDealSecret(
+        escrowSecretKey,
+        'escrow',
+        dealId,
+      );
 
       // Update deal with escrow data and enqueue token issuance atomically:
       // if enqueueing fails, the escrow-key write must roll back too, since
@@ -997,8 +1000,10 @@ export class TradeDealsService {
       }
 
       if (investorShares.length > 0) {
-        const issuerSecret = await this.stellarService.decryptSecret(
+        const issuerSecret = await this.stellarService.decryptDealSecret(
           deal.issuerSecretKey,
+          'issuer',
+          dealId,
         );
 
         this.logger.info(
@@ -1102,8 +1107,10 @@ export class TradeDealsService {
       }
 
       if (investorShares.length > 0) {
-        const issuerSecret = await this.stellarService.decryptSecret(
+        const issuerSecret = await this.stellarService.decryptDealSecret(
           deal.issuerSecretKey,
+          'issuer',
+          dealId,
         );
 
         this.logger.info(
@@ -1233,7 +1240,11 @@ export class TradeDealsService {
       tokenAmount: Number(investment.tokenAmount),
     }));
     try {
-      const issuerSecret = await this.stellarService.decryptSecret(deal.issuerSecretKey);
+      const issuerSecret = await this.stellarService.decryptDealSecret(
+        deal.issuerSecretKey,
+        'issuer',
+        deal.id,
+      );
       // One Stellar transaction covers every holder: a failed submission cannot
       // leave the deal marked expired with only some holders clawed back.
       await this.stellarService.clawbackTokens(

@@ -456,8 +456,10 @@ export class AdminController {
       );
     }
 
-    const issuerSecret = this.stellarService.decryptSecret(
+    const issuerSecret = await this.stellarService.decryptDealSecret(
       deal.issuerSecretKey,
+      'issuer',
+      deal.id,
     );
     const txId = await this.stellarService.freezeAsset(
       issuerSecret,

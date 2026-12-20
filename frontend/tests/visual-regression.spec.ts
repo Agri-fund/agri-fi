@@ -12,7 +12,7 @@ async function dismissNextDevErrors(page: Page) {
 
 test.describe('visual regression baselines', () => {
   test('transparency page renders seeded API data', async ({ page }) => {
-    await page.route('**/api/trade-deals', async (route) => {
+    await page.route('**/api/trade-deals*', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -69,5 +69,94 @@ test.describe('visual regression baselines', () => {
     await expect(page.locator('div.min-h-screen.flex').first()).toHaveScreenshot(
       'login-mobile.png',
     );
+  });
+
+  test('progressive deal image keeps layout stable on a slow network', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.route('**/api/trade-deals*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            id: 'slow-image-deal',
+            commodity: 'Cocoa',
+            quantity: 100,
+            quantity_unit: 'kg',
+            total_value: 10000,
+            total_invested: 2500,
+            token_count: 1000,
+            tokens_remaining: 750,
+            token_symbol: 'COCOA',
+            status: 'open',
+            delivery_date: '2026-12-31T00:00:00.000Z',
+            created_at: '2026-01-01T00:00:00.000Z',
+            cover_image_url: 'https://images.example.com/slow-cocoa.jpg',
+          },
+        ]),
+      });
+    });
+
+    let releaseImage = () => {};
+    const imageGate = new Promise<void>((resolve) => {
+      releaseImage = resolve;
+    });
+    await page.route('**/_next/image**', async (route) => {
+      await imageGate;
+      await route.fulfill({
+        status: 200,
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#86efac"/></svg>',
+      });
+    });
+
+    await page.goto('/en/marketplace', { waitUntil: 'domcontentloaded' });
+    const imageWrapper = page.locator('[data-testid="progressive-image"]').first();
+    await expect(imageWrapper).toBeVisible();
+    const before = await imageWrapper.boundingBox();
+    expect(before).not.toBeNull();
+    await expect(page.locator('[data-testid="progressive-image-placeholder"]').first()).toBeVisible();
+
+    releaseImage();
+    await expect(page.locator('[data-testid="progressive-image"] img').first()).toBeVisible();
+    const after = await imageWrapper.boundingBox();
+    expect(after?.height).toBe(before?.height);
+    expect(after?.width).toBe(before?.width);
+    await imageWrapper.screenshot({ path: 'visual-test-results/progressive-image-slow.png' });
+  });
+
+  test('progressive image shows an accessible retry when the asset is missing', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.route('**/api/trade-deals*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            id: 'missing-image-deal',
+            commodity: 'Coffee',
+            quantity: 50,
+            quantity_unit: 'kg',
+            total_value: 5000,
+            total_invested: 1000,
+            token_count: 500,
+            tokens_remaining: 400,
+            token_symbol: 'COFFEE',
+            status: 'open',
+            delivery_date: '2026-12-31T00:00:00.000Z',
+            created_at: '2026-01-01T00:00:00.000Z',
+            cover_image_url: 'https://images.example.com/missing-coffee.jpg',
+          },
+        ]),
+      });
+    });
+    await page.route('**/_next/image**', (route) => route.abort());
+
+    await page.goto('/en/marketplace', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('img', { name: 'Coffee cover photo' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Retry' }).first()).toBeVisible();
+    await page.locator('[data-testid="progressive-image"]').first().screenshot({
+      path: 'visual-test-results/progressive-image-missing.png',
+    });
   });
 });

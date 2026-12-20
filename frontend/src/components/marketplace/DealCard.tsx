@@ -1,5 +1,5 @@
-import Image from 'next/image';
 import Link from 'next/link';
+import ProgressiveImage from '@/components/ui/ProgressiveImage';
 import { Deal } from '@/lib/api';
 import { useCurrencyFormat } from '@/hooks/useCurrencyFormat';
 import { useNumberFormat } from '@/hooks/useNumberFormat';
@@ -50,15 +50,15 @@ function DealCoverImage({ deal }: { deal: Deal }) {
   }
 
   return (
-    <div className="relative h-32 w-full bg-slate-100">
-      <Image
-        src={deal.cover_image_url}
-        alt={`${deal.commodity} cover photo`}
-        fill
-        sizes={CARD_IMAGE_SIZES}
-        className="object-cover"
-      />
-    </div>
+    <ProgressiveImage
+      src={deal.cover_image_url}
+      alt={`${deal.commodity} cover photo`}
+      fill
+      sizes={CARD_IMAGE_SIZES}
+      aspectRatio="16 / 9"
+      containerClassName="w-full bg-slate-100"
+      className="object-cover"
+    />
   );
 }
 

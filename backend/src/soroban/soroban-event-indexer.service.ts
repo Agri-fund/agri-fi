@@ -53,6 +53,7 @@ export interface ContractEvent {
   type: string;
   topic: string[];
   value: Record<string, unknown>;
+  pagingToken?: string;
 }
 
 @Injectable()
@@ -64,6 +65,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   private lastLedger: number = 0;
   private readonly processedEventsCache = new Map<string, ProcessedEvent>();
   private isRunning = false;
+  private replayedEvents = 0;
+  private duplicatesSkipped = 0;
+  private gapRangesDetected = 0;
+  private lastGapRange: { fromLedger: number; toLedger: number } | null = null;
 
   // Contract addresses across all 6 contracts
   private readonly contractAddresses = {
@@ -201,7 +206,8 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Poll for new events from the Soroban RPC
+   * Poll for new events from the Soroban RPC. The cursor advances only after
+   * every event up to that point is safely persisted and cached.
    */
   private async pollForEvents() {
     if (!this.isRunning || this.lastLedger === 0) {
@@ -209,10 +215,33 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
-      // Query events from RPC
-      const events = await this.queryEvents();
+      const result = await this.queryEvents();
+      const events = result.events
+        .slice()
+        .sort((a, b) =>
+          a.ledger !== b.ledger
+            ? a.ledger - b.ledger
+            : String(a.id).localeCompare(String(b.id)),
+        );
 
       if (events.length === 0) {
+        if (
+          result.paginationComplete &&
+          result.latestLedger > this.lastLedger
+        ) {
+          const gapThreshold = this.config.get<number>(
+            'SOROBAN_GAP_SCAN_THRESHOLD_LEDGERS',
+            100,
+          );
+          if (result.latestLedger - this.lastLedger >= gapThreshold) {
+            const gaps = await this.scanForGapRanges(
+              this.lastLedger,
+              result.latestLedger,
+            );
+            this.recordGaps(gaps);
+          }
+          this.lastLedger = result.latestLedger + 1;
+        }
         return;
       }
 
@@ -221,15 +250,48 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         'Retrieved events from RPC',
       );
 
-      // Process each event
+      let lastPersisted: ContractEvent | null = null;
+      let failedEvent: ContractEvent | null = null;
+      const gapThreshold = this.config.get<number>(
+        'SOROBAN_GAP_SCAN_THRESHOLD_LEDGERS',
+        100,
+      );
+
       for (const event of events) {
-        await this.processEvent(event);
+        const previousLedger = lastPersisted?.ledger ?? this.lastLedger - 1;
+        if (event.ledger - previousLedger >= gapThreshold) {
+          const gaps = await this.scanForGapRanges(
+            previousLedger + 1,
+            event.ledger - 1,
+          );
+          this.recordGaps(gaps);
+        }
+        const persisted = await this.processEvent(event);
+        if (!persisted) {
+          failedEvent = event;
+          break;
+        }
+        lastPersisted = event;
       }
 
-      // Update last ledger
-      if (events.length > 0) {
-        const maxLedger = Math.max(...events.map((e) => e.ledger));
-        this.lastLedger = maxLedger;
+      if (failedEvent) {
+        // Hold the cursor at the failed ledger so the next poll retries it.
+        this.lastLedger = Math.max(this.lastLedger, failedEvent.ledger);
+        this.logger.warn(
+          { eventId: failedEvent.id, ledger: failedEvent.ledger },
+          'Event persistence failed; cursor held for retry',
+        );
+        return;
+      }
+
+      if (lastPersisted) {
+        this.lastLedger = lastPersisted.ledger + 1;
+      }
+      if (
+        result.paginationComplete &&
+        result.latestLedger >= this.lastLedger
+      ) {
+        this.lastLedger = result.latestLedger + 1;
       }
     } catch (error) {
       this.logger.error({ error }, 'Error during event polling');
@@ -237,34 +299,78 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Query events from Soroban RPC
+   * Query events from Soroban RPC, following pagination tokens when the
+   * result set spans more than one page.
    */
-  private async queryEvents(): Promise<ContractEvent[]> {
-    try {
-      // Query for contract events using the RPC getEvents method
-      const eventsResponse = await (this.rpcServer as any).getEvents({
-        startLedger: this.lastLedger,
-        filters: this.buildEventFilters(),
-        limit: 100,
-      });
+  private async queryEvents(): Promise<{
+    events: ContractEvent[];
+    latestLedger: number;
+    paginationComplete: boolean;
+  }> {
+    const limit = 100;
+    const maxPages = Math.max(
+      1,
+      this.config.get<number>('SOROBAN_EVENT_MAX_PAGES', 10) || 10,
+    );
+    const filters = this.buildEventFilters();
+    const collected: ContractEvent[] = [];
+    let latestLedger = 0;
+    let cursor: string | undefined;
+    let complete = false;
 
-      if (!eventsResponse || !eventsResponse.events) {
-        return [];
+    for (let page = 0; page < maxPages; page++) {
+      const params: Record<string, unknown> = { filters, limit };
+      if (cursor) {
+        params.cursor = cursor;
+      } else {
+        params.startLedger = this.lastLedger;
       }
 
-      return eventsResponse.events.map((event: any): ContractEvent => ({
-        id: `${event.id}`,
-        transactionHash: event.transactionHash,
-        ledger: event.ledger,
-        contractId: event.contractId,
-        type: event.type,
-        topic: event.topic || [],
-        value: event.value || {},
-      }));
-    } catch (error) {
-      this.logger.debug({ error }, 'Error querying events from RPC');
-      return [];
+      const eventsResponse = await (this.rpcServer as any).getEvents(params);
+      if (!eventsResponse || !eventsResponse.events) {
+        complete = true;
+        break;
+      }
+      latestLedger = Math.max(
+        latestLedger,
+        Number(eventsResponse.latestLedger ?? 0),
+      );
+
+      const pageEvents = eventsResponse.events.map(
+        (event: any): ContractEvent => ({
+          id: `${event.id}`,
+          transactionHash: event.transactionHash,
+          ledger: event.ledger,
+          contractId: event.contractId,
+          type: event.type,
+          topic: event.topic || [],
+          value: event.value || {},
+          pagingToken: event.pagingToken,
+        }),
+      );
+      collected.push(...pageEvents);
+
+      if (pageEvents.length < limit) {
+        complete = true;
+        break;
+      }
+
+      const lastEvent = pageEvents[pageEvents.length - 1];
+      const nextCursor =
+        eventsResponse.cursor ??
+        eventsResponse.pagingToken ??
+        lastEvent?.pagingToken ??
+        lastEvent?.id;
+      if (!nextCursor || String(nextCursor) === cursor) {
+        // Cursor did not advance: leave pagination incomplete so callers do
+        // not skip the remaining range.
+        complete = false;
+        break;
+      }
+      cursor = String(nextCursor);
     }
+
+    return { events: collected, latestLedger, paginationComplete: complete };
   }
 
   /**
@@ -289,38 +395,42 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   /**
    * Process a single contract event
    */
-  private async processEvent(event: ContractEvent) {
-    // Check if already processed
-    const eventKey = `${event.transactionHash}-${event.contractId}-${event.type}`;
+  private eventKey(event: ContractEvent): string {
+    return event.id ? `id:${event.id}` : this.computeEventHash(event);
+  }
+
+  private async processEvent(event: ContractEvent): Promise<boolean> {
+    const eventKey = this.eventKey(event);
     if (this.processedEventsCache.has(eventKey)) {
-      return;
+      this.duplicatesSkipped++;
+      return true;
     }
 
     try {
-      // Determine contract name if known
       const contractName = Object.entries(this.contractAddresses).find(
         ([, addr]) => addr && addr.toLowerCase() === event.contractId.toLowerCase(),
       )?.[0];
 
+      let persisted = true;
       const standardized = normalizeContractEvent(event, contractName);
       if (standardized) {
-        await this.dispatchStandardizedEvent(standardized);
-      } else {
-        // Fallback to legacy routing
-        if (event.contractId === this.contractAddresses.farmCampaign) {
-          await this.handleFarmCampaignEvent(event);
-        } else if (
-          event.contractId === this.contractAddresses.marketplaceSettlement
-        ) {
-          await this.handleMarketplaceSettlementEvent(event);
-        } else if (
-          event.contractId === this.contractAddresses.revenueDistributor
-        ) {
-          await this.handleRevenueDistributorEvent(event);
-        }
+        persisted = await this.dispatchStandardizedEvent(standardized);
+      } else if (event.contractId === this.contractAddresses.farmCampaign) {
+        persisted = await this.handleFarmCampaignEvent(event);
+      } else if (
+        event.contractId === this.contractAddresses.marketplaceSettlement
+      ) {
+        persisted = await this.handleMarketplaceSettlementEvent(event);
+      } else if (
+        event.contractId === this.contractAddresses.revenueDistributor
+      ) {
+        persisted = await this.handleRevenueDistributorEvent(event);
       }
 
-      // Mark as processed
+      if (!persisted) {
+        return false;
+      }
+
       this.processedEventsCache.set(eventKey, {
         eventId: event.id,
         transactionHash: event.transactionHash,
@@ -329,7 +439,6 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         processedAt: new Date(),
       });
 
-      // Clean up old cache entries (keep last 1000)
       if (this.processedEventsCache.size > 1000) {
         const firstKey = this.processedEventsCache.keys().next().value;
         this.processedEventsCache.delete(firstKey);
@@ -339,82 +448,73 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         { transactionHash: event.transactionHash, eventType: event.type },
         'Event processed successfully',
       );
+      return true;
     } catch (error) {
       this.logger.warn(
         { error, transactionHash: event.transactionHash },
         'Error processing event',
       );
+      return false;
     }
   }
 
   /**
    * Handle FarmCampaign contract events
    */
-  private async handleFarmCampaignEvent(event: ContractEvent) {
+  private async handleFarmCampaignEvent(event: ContractEvent): Promise<boolean> {
     const { type, value, transactionHash } = event;
 
     switch (type) {
       case 'milestone_completed':
-        await this.handleMilestoneCompleted(value as any, transactionHash);
-        break;
-
+        return this.handleMilestoneCompleted(value as any, transactionHash);
       case 'partial_release':
-        await this.handlePartialRelease(value as any, transactionHash);
-        break;
-
+        return this.handlePartialRelease(value as any, transactionHash);
       case 'funding_received':
-        await this.handleFundingReceived(value as any, transactionHash);
-        break;
-
+        return this.handleFundingReceived(value as any, transactionHash);
       case 'campaign_status_changed':
-        await this.handleCampaignStatusChanged(value as any, transactionHash);
-        break;
-
+        return this.handleCampaignStatusChanged(value as any, transactionHash);
       default:
         this.logger.debug({ eventType: type }, 'Unknown event type');
+        return true;
     }
   }
 
   /**
    * Handle MarketplaceSettlement contract events
    */
-  private async handleMarketplaceSettlementEvent(event: ContractEvent) {
+  private async handleMarketplaceSettlementEvent(event: ContractEvent): Promise<boolean> {
     const { type, value, transactionHash } = event;
 
     switch (type) {
       case 'settlement_completed':
-        await this.handleSettlementCompleted(value as any, transactionHash);
-        break;
-
+        return this.handleSettlementCompleted(value as any, transactionHash);
       case 'trade_settled':
-        await this.handleTradeSettled(value as any, transactionHash);
-        break;
-
+        return this.handleTradeSettled(value as any, transactionHash);
       default:
         this.logger.debug({ eventType: type }, 'Unknown settlement event');
+        return true;
     }
   }
 
   /**
    * Handle RevenueDistributor contract events
    */
-  private async handleRevenueDistributorEvent(event: ContractEvent) {
+  private async handleRevenueDistributorEvent(event: ContractEvent): Promise<boolean> {
     const { type, value, transactionHash } = event;
 
     switch (type) {
       case 'revenue_distributed':
-        await this.handleRevenueDistributed(value as any, transactionHash);
-        break;
-
+        return this.handleRevenueDistributed(value as any, transactionHash);
       default:
         this.logger.debug({ eventType: type }, 'Unknown revenue event');
+        return true;
     }
   }
 
   /**
    * Handle milestone completion event
    */
-  private async handleMilestoneCompleted(data: any, txHash: string) {
+  private async handleMilestoneCompleted(data: any, txHash: string): Promise<boolean> {
     try {
       const { dealId, milestoneIndex } = data;
 
@@ -450,18 +550,20 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
           timestamp: new Date(),
         });
       }
+      return true;
     } catch (error) {
       this.logger.error(
         { error, txHash },
         'Error handling milestone_completed event',
       );
+      return false;
     }
   }
 
   /**
    * Handle partial release event
    */
-  private async handlePartialRelease(data: any, txHash: string) {
+  private async handlePartialRelease(data: any, txHash: string): Promise<boolean> {
     try {
       const { dealId, amountBps, amount } = data;
 
@@ -485,18 +587,20 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         { dealId, amountBps, amount, txHash },
         'Partial release executed on-chain',
       );
+      return true;
     } catch (error) {
       this.logger.error(
         { error, txHash },
         'Error handling partial_release event',
       );
+      return false;
     }
   }
 
   /**
    * Handle funding received event
    */
-  private async handleFundingReceived(data: any, txHash: string) {
+  private async handleFundingReceived(data: any, txHash: string): Promise<boolean> {
     try {
       const { dealId, investorId, amount } = data;
 
@@ -523,18 +627,20 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         { dealId, investorId, amount, txHash },
         'Funding received on-chain',
       );
+      return true;
     } catch (error) {
       this.logger.error(
         { error, txHash },
         'Error handling funding_received event',
       );
+      return false;
     }
   }
 
   /**
    * Handle campaign status change event
    */
-  private async handleCampaignStatusChanged(data: any, txHash: string) {
+  private async handleCampaignStatusChanged(data: any, txHash: string): Promise<boolean> {
     try {
       const { dealId, newStatus } = data;
 
@@ -582,18 +688,20 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         txHash,
         timestamp: new Date(),
       });
+      return true;
     } catch (error) {
       this.logger.error(
         { error, txHash },
         'Error handling campaign_status_changed event',
       );
+      return false;
     }
   }
 
   /**
    * Handle settlement completed event
    */
-  private async handleSettlementCompleted(data: any, txHash: string) {
+  private async handleSettlementCompleted(data: any, txHash: string): Promise<boolean> {
     try {
       const { dealId, settlementAmount } = data;
 
@@ -609,18 +717,20 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         txHash,
         timestamp: new Date(),
       });
+      return true;
     } catch (error) {
       this.logger.error(
         { error, txHash },
         'Error handling settlement_completed event',
       );
+      return false;
     }
   }
 
   /**
    * Handle trade settled event
    */
-  private async handleTradeSettled(data: any, txHash: string) {
+  private async handleTradeSettled(data: any, txHash: string): Promise<boolean> {
     try {
       const { dealId } = data;
 
@@ -632,18 +742,20 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         txHash,
         timestamp: new Date(),
       });
+      return true;
     } catch (error) {
       this.logger.error(
         { error, txHash },
         'Error handling trade_settled event',
       );
+      return false;
     }
   }
 
   /**
    * Handle revenue distributed event
    */
-  private async handleRevenueDistributed(data: any, txHash: string) {
+  private async handleRevenueDistributed(data: any, txHash: string): Promise<boolean> {
     try {
       const { dealId, amount, distributionCount } = data;
 
@@ -660,83 +772,64 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         txHash,
         timestamp: new Date(),
       });
+      return true;
     } catch (error) {
       this.logger.error(
         { error, txHash },
         'Error handling revenue_distributed event',
       );
+      return false;
     }
   }
 
   /**
    * Dispatches a standardized schema v1 event to its corresponding DB handler
    */
-  private async dispatchStandardizedEvent(event: StandardizedEventPayload) {
+  private async dispatchStandardizedEvent(event: StandardizedEventPayload): Promise<boolean> {
     const { schemaTopic, data, transactionHash } = event;
 
     switch (schemaTopic) {
       case 'farm_campaign.milestone_completed':
       case 'escrow.milestone_completed':
-        await this.handleMilestoneCompleted(data, transactionHash);
-        break;
-
+        return this.handleMilestoneCompleted(data, transactionHash);
       case 'farm_campaign.partial_released':
-        await this.handlePartialRelease(data, transactionHash);
-        break;
-
+        return this.handlePartialRelease(data, transactionHash);
       case 'farm_campaign.invested':
       case 'escrow.funded':
-        await this.handleFundingReceived(data, transactionHash);
-        break;
-
+        return this.handleFundingReceived(data, transactionHash);
       case 'farm_campaign.status_changed':
-        await this.handleCampaignStatusChanged(data, transactionHash);
-        break;
-
+        return this.handleCampaignStatusChanged(data, transactionHash);
       case 'farm_campaign_settlement.settlement_completed':
-        await this.handleSettlementCompleted(data, transactionHash);
-        break;
-
+        return this.handleSettlementCompleted(data, transactionHash);
       case 'marketplace_settlement.trade_settled':
       case 'escrow.settled':
-        await this.handleTradeSettled(data, transactionHash);
-        break;
-
+        return this.handleTradeSettled(data, transactionHash);
       case 'marketplace_settlement.order_created':
-        await this.handleOrderCreated(data, transactionHash);
-        break;
-
+        return this.handleOrderCreated(data, transactionHash);
       case 'revenue_distributor.revenue_distributed':
       case 'farm_campaign.revenue_distributed':
-        await this.handleRevenueDistributed(data, transactionHash);
-        break;
-
+        return this.handleRevenueDistributed(data, transactionHash);
       case 'escrow.compliance_halt':
-        await this.handleComplianceHalt(data, transactionHash);
-        break;
-
+        return this.handleComplianceHalt(data, transactionHash);
       case 'escrow.refunded':
       case 'farm_campaign.refunded':
       case 'marketplace_settlement.order_refunded':
-        await this.handleRefund(data, transactionHash);
-        break;
-
+        return this.handleRefund(data, transactionHash);
       case 'project_factory.campaign_created':
-        await this.handleFactoryCampaignCreated(data, transactionHash);
-        break;
-
+        return this.handleFactoryCampaignCreated(data, transactionHash);
       default:
         this.logger.debug(
           { schemaTopic, contract: event.contract },
           'Processed schema event with no dedicated DB mutations needed',
         );
+        return true;
     }
   }
 
   /**
    * Handle order created in marketplace settlement
    */
-  private async handleOrderCreated(data: any, txHash: string) {
+  private async handleOrderCreated(data: any, txHash: string): Promise<boolean> {
     try {
       const { orderId, buyer, amount } = data;
       await this.txLogRepo.update(
@@ -752,15 +845,17 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         timestamp: new Date(),
       });
       this.logger.info({ orderId, buyer, amount, txHash }, 'Marketplace order created on-chain');
+      return true;
     } catch (error) {
       this.logger.error({ error, txHash }, 'Error handling order_created event');
+      return false;
     }
   }
 
   /**
    * Handle compliance halt in escrow contract
    */
-  private async handleComplianceHalt(data: any, txHash: string) {
+  private async handleComplianceHalt(data: any, txHash: string): Promise<boolean> {
     try {
       const { flaggedAccount } = data;
       this.logger.warn({ flaggedAccount, txHash }, 'Escrow compliance halt triggered on-chain');
@@ -769,15 +864,17 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         txHash,
         timestamp: new Date(),
       });
+      return true;
     } catch (error) {
       this.logger.error({ error, txHash }, 'Error handling compliance_halt event');
+      return false;
     }
   }
 
   /**
    * Handle refund events
    */
-  private async handleRefund(data: any, txHash: string) {
+  private async handleRefund(data: any, txHash: string): Promise<boolean> {
     try {
       const { contributor, investor, amount } = data;
       const recipient = contributor || investor;
@@ -788,15 +885,17 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         txHash,
         timestamp: new Date(),
       });
+      return true;
     } catch (error) {
       this.logger.error({ error, txHash }, 'Error handling refund event');
+      return false;
     }
   }
 
   /**
    * Handle project factory campaign creation
    */
-  private async handleFactoryCampaignCreated(data: any, txHash: string) {
+  private async handleFactoryCampaignCreated(data: any, txHash: string): Promise<boolean> {
     try {
       const { dealId, contractAddress } = data;
       if (dealId) {
@@ -809,8 +908,10 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
         timestamp: new Date(),
       });
       this.logger.info({ dealId, contractAddress, txHash }, 'Child campaign deployed by factory');
+      return true;
     } catch (error) {
       this.logger.error({ error, txHash }, 'Error handling factory campaign_created event');
+      return false;
     }
   }
 
@@ -822,7 +923,100 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
       isRunning: this.isRunning,
       lastLedger: this.lastLedger,
       processedEventsCount: this.processedEventsCache.size,
+      replayMetrics: {
+        replayedEvents: this.replayedEvents,
+        duplicatesSkipped: this.duplicatesSkipped,
+      },
+      gapMetrics: {
+        gapRangesDetected: this.gapRangesDetected,
+        lastGapRange: this.lastGapRange,
+      },
     };
+  }
+
+  private recordGaps(gaps: Array<{ fromLedger: number; toLedger: number }>): void {
+    if (gaps.length === 0) return;
+    this.gapRangesDetected += gaps.length;
+    this.lastGapRange = gaps[gaps.length - 1];
+    for (const gap of gaps) {
+      this.logger.warn(
+        { fromLedger: gap.fromLedger, toLedger: gap.toLedger },
+        'Detected Soroban event ledger gap',
+      );
+      this.queueService.emit('soroban.events.gap', {
+        fromLedger: gap.fromLedger,
+        toLedger: gap.toLedger,
+        timestamp: new Date(),
+      });
+    }
+    this.emitMetrics();
+  }
+
+  private emitMetrics(): void {
+    this.queueService.emit('soroban.events.metrics', {
+      lastLedger: this.lastLedger,
+      replayedEvents: this.replayedEvents,
+      duplicatesSkipped: this.duplicatesSkipped,
+      gapRangesDetected: this.gapRangesDetected,
+      lastGapRange: this.lastGapRange,
+      processedEventsCount: this.processedEventsCache.size,
+      timestamp: new Date(),
+    });
+  }
+
+  /**
+   * Bounded gap scan: walks at most maxLedgers from fromLedger to toLedger in
+   * fixed windows and reports windows where no events were returned.
+   */
+  async scanForGapRanges(
+    fromLedger: number,
+    toLedger: number,
+    maxLedgers?: number,
+    contractId?: string,
+  ): Promise<Array<{ fromLedger: number; toLedger: number }>> {
+    if (toLedger < fromLedger) return [];
+    const configuredMax = Math.max(
+      1,
+      this.config.get<number>('SOROBAN_GAP_SCAN_MAX_LEDGERS', 1000) || 1000,
+    );
+    const boundedEnd = Math.min(
+      toLedger,
+      fromLedger + (maxLedgers ?? configuredMax) - 1,
+    );
+    const filters = contractId
+      ? [{ contractIds: [contractId], type: 'contract' }]
+      : this.buildEventFilters();
+    const gaps: Array<{ fromLedger: number; toLedger: number }> = [];
+    const windowSize = 100;
+
+    for (let start = fromLedger; start <= boundedEnd; start += windowSize) {
+      const end = Math.min(start + windowSize - 1, boundedEnd);
+      try {
+        const response = await (this.rpcServer as any).getEvents({
+          startLedger: start,
+          endLedger: end,
+          filters,
+          limit: windowSize,
+        });
+        if (!response || !response.events || response.events.length === 0) {
+          gaps.push({ fromLedger: start, toLedger: end });
+          continue;
+        }
+        const minLedger = Math.min(
+          ...response.events.map((event: any) => Number(event.ledger)),
+        );
+        if (minLedger > start) {
+          gaps.push({ fromLedger: start, toLedger: minLedger - 1 });
+        }
+      } catch (error) {
+        this.logger.warn(
+          { error, fromLedger: start, toLedger: end },
+          'Gap scan window failed; recording as gap',
+        );
+        gaps.push({ fromLedger: start, toLedger: end });
+      }
+    }
+    return gaps;
   }
 
   /**
@@ -853,38 +1047,40 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
     let duplicates = 0;
 
     try {
-      // Query events from the specified ledger range
       const events = await this.queryEventsFromRange(
         contractId,
         fromLedger,
         endLedger,
       );
+      const ordered = events
+        .slice()
+        .sort((a, b) =>
+          a.ledger !== b.ledger
+            ? a.ledger - b.ledger
+            : String(a.id).localeCompare(String(b.id)),
+        );
 
-      for (const event of events) {
-        const eventHash = this.computeEventHash(event);
+      for (const event of ordered) {
+        const eventHash = this.eventKey(event);
 
-        // Check if already processed (idempotent check)
         if (this.processedEventsCache.has(eventHash)) {
           duplicates++;
+          this.duplicatesSkipped++;
           continue;
         }
 
-        // Process the event
-        await this.processEvent(event);
+        const persisted = await this.processEvent(event);
+        if (!persisted) {
+          throw new Error(
+            `Failed to persist replayed event ${event.id} at ledger ${event.ledger}`,
+          );
+        }
         processed++;
-
-        // Mark as processed
-        this.processedEventsCache.set(eventHash, {
-          eventId: event.id,
-          transactionHash: event.transactionHash,
-          contractId: event.contractId,
-          eventType: event.type,
-          processedAt: new Date(),
-        });
+        this.replayedEvents++;
       }
 
-      // Detect gaps in the ledger sequence
       gaps = await this.detectLedgerGaps(fromLedger, endLedger, contractId);
+      this.emitMetrics();
 
       this.logger.info(
         { processed, gaps, duplicates, fromLedger, toLedger: endLedger },
@@ -964,63 +1160,24 @@ export class SorobanEventIndexer implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Detect gaps in the ledger sequence for a contract
+   * Detect gaps in the ledger sequence for a contract using the bounded scan.
    */
   private async detectLedgerGaps(
     fromLedger: number,
     toLedger: number,
     contractId: string,
   ): Promise<number> {
-    let gaps = 0;
-    let expectedLedger = fromLedger;
-
-    // Query ledgers in the range and check for continuity
-    const batchSize = 100;
-    let currentLedger = fromLedger;
-
-    while (currentLedger <= toLedger) {
-      try {
-        const batchEndLedger = Math.min(currentLedger + batchSize - 1, toLedger);
-        const eventsResponse = await (this.rpcServer as any).getEvents({
-          startLedger: currentLedger,
-          endLedger: batchEndLedger,
-          filters: [
-            {
-              contractIds: [contractId],
-              type: 'contract',
-            },
-          ],
-          limit: batchSize,
-        });
-
-        if (eventsResponse?.events && eventsResponse.events.length > 0) {
-          const minLedgerInBatch = Math.min(
-            ...eventsResponse.events.map((e: any) => e.ledger),
-          );
-          const maxLedgerInBatch = Math.max(
-            ...eventsResponse.events.map((e: any) => e.ledger),
-          );
-
-          // Check for gaps between batches
-          if (minLedgerInBatch > expectedLedger) {
-            gaps += minLedgerInBatch - expectedLedger;
-          }
-
-          expectedLedger = maxLedgerInBatch + 1;
-        }
-
-        currentLedger = batchEndLedger + 1;
-      } catch (error) {
-        this.logger.warn(
-          { error, ledger: currentLedger },
-          'Error detecting gaps, assuming gap',
-        );
-        gaps += batchSize;
-        currentLedger += batchSize;
-      }
-    }
-
-    return gaps;
+    const ranges = await this.scanForGapRanges(
+      fromLedger,
+      toLedger,
+      undefined,
+      contractId,
+    );
+    this.recordGaps(ranges);
+    return ranges.reduce(
+      (total, range) => total + (range.toLedger - range.fromLedger + 1),
+      0,
+    );
   }
 
   /**
