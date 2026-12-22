@@ -1,4 +1,10 @@
-import { ExecutionContext, Inject, Injectable } from '@nestjs/common';
+import {
+  ExecutionContext,
+  HttpException,
+  HttpStatus,
+  Inject,
+  Injectable,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
@@ -11,6 +17,7 @@ import {
   ThrottlerRequest,
   ThrottlerStorage,
 } from '@nestjs/throttler';
+import { AuditService } from '../audit/audit.service';
 import {
   RateLimitSettings,
   SensitiveBucket,
@@ -18,12 +25,41 @@ import {
 } from './rate-limit.config';
 
 const IDENTITY_CACHE_KEY = '__rateLimitIdentity';
+const BUCKET_STATE_CACHE_KEY = '__rateLimitBucketState';
+const STATE_TTL_SECONDS = 60;
+
+export type RateLimitRole = 'farmer' | 'trader' | 'investor' | 'admin';
 
 export type RateLimitIdentity =
-  { kind: 'user'; sub: string } | { kind: 'anonymous'; ip: string };
+  | { kind: 'user'; sub: string; role: RateLimitRole }
+  | { kind: 'anonymous'; ip: string };
 
 interface MaybeJwtPayload {
   sub?: unknown;
+  role?: unknown;
+}
+
+interface TokenBucketState {
+  tokens: number;
+  updatedAt: number;
+}
+
+interface BucketDecision {
+  allowed: boolean;
+  limit: number;
+  remaining: number;
+  resetSeconds: number;
+  retryAfterSeconds: number;
+}
+
+/**
+ * Minimal Redis surface used for shared token-bucket state. The concrete
+ * client is resolved lazily so the guard keeps working in deployments where
+ * Redis is unavailable (it then degrades to in-process state).
+ */
+interface RedisLike {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, mode: 'EX', ttlSeconds: number): Promise<unknown>;
 }
 
 /**
@@ -41,6 +77,8 @@ interface MaybeJwtPayload {
 export class UserThrottlerGuard extends ThrottlerGuard {
   private readonly settings: RateLimitSettings;
   private readonly trustProxy: boolean;
+  private readonly localBuckets = new Map<string, TokenBucketState>();
+  private redisClient: RedisLike | null | undefined;
 
   constructor(
     @Inject(getOptionsToken()) options: ThrottlerModuleOptions,
@@ -48,6 +86,7 @@ export class UserThrottlerGuard extends ThrottlerGuard {
     reflector: Reflector,
     private readonly jwtService: JwtService,
     config: ConfigService,
+    private readonly auditService: AuditService,
   ) {
     super(options, storageService, reflector);
     this.settings = readRateLimitSettings(config);
@@ -58,19 +97,26 @@ export class UserThrottlerGuard extends ThrottlerGuard {
   protected async handleRequest(
     requestProps: ThrottlerRequest,
   ): Promise<boolean> {
-    const tier =
-      this.settings.tiers[requestProps.throttler.name as SensitiveBucket];
-    if (!tier) {
-      return super.handleRequest(requestProps);
+    const { req, res } = this.getRequestResponse(requestProps.context);
+    const identity = this.identity(req);
+    const endpoint = this.endpointOf(req);
+    const limit = this.resolveLimit(
+      identity,
+      requestProps.throttler.name as SensitiveBucket,
+      endpoint,
+      requestProps.limit,
+    );
+    const key = this.bucketKey(identity, requestProps.throttler.name, endpoint);
+    const decision = await this.consume(key, limit);
+    this.applyHeaders(res, decision);
+
+    if (decision.allowed) {
+      return true;
     }
-    const { req } = this.getRequestResponse(requestProps.context);
-    if (this.identity(req).kind === 'user') {
-      return super.handleRequest(requestProps);
-    }
-    return super.handleRequest({
-      ...requestProps,
-      limit: Math.min(requestProps.limit, tier.anonymous),
-    });
+
+    await this.recordViolation(identity, endpoint, limit);
+    this.throwRateLimitExceeded(decision);
+    return false;
   }
 
   protected async getTracker(req: Record<string, any>): Promise<string> {
@@ -100,6 +146,177 @@ export class UserThrottlerGuard extends ThrottlerGuard {
     await super.throwThrottlingException(context, throttlerLimitDetail);
   }
 
+  private resolveLimit(
+    identity: RateLimitIdentity,
+    bucket: SensitiveBucket,
+    endpoint: string,
+    fallback: number,
+  ): number {
+    const override = this.settings.endpointOverrides[endpoint];
+    if (typeof override === 'number' && override > 0) {
+      return override;
+    }
+    const tier = this.settings.tiers[bucket];
+    if (!tier) {
+      return fallback;
+    }
+    if (identity.kind === 'user') {
+      const roleLimit = this.settings.roleLimits[identity.role];
+      return Math.min(tier.authenticated ?? fallback, roleLimit ?? fallback);
+    }
+    return Math.min(fallback, tier.anonymous);
+  }
+
+  private bucketKey(
+    identity: RateLimitIdentity,
+    bucket: string,
+    endpoint: string,
+  ): string {
+    const subject =
+      identity.kind === 'user'
+        ? `user:${identity.sub}:${identity.role}`
+        : `ip:${identity.ip}`;
+    return `rate-limit:${subject}:${bucket}:${endpoint}`;
+  }
+
+  private async consume(key: string, limit: number): Promise<BucketDecision> {
+    const now = Date.now();
+    const capacity = Math.max(1, limit);
+    const refillPerMs = capacity / (STATE_TTL_SECONDS * 1000);
+    const previous = await this.readState(key);
+    const elapsed = previous ? Math.max(0, now - previous.updatedAt) : 0;
+    const available = previous
+      ? Math.min(capacity, previous.tokens + elapsed * refillPerMs)
+      : capacity;
+    const allowed = available >= 1;
+    const tokens = allowed ? available - 1 : available;
+    await this.writeState(key, { tokens, updatedAt: now });
+
+    const missing = Math.max(0, 1 - tokens);
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil(missing / refillPerMs / 1000),
+    );
+    const resetSeconds = Math.max(
+      1,
+      Math.ceil((capacity - tokens) / refillPerMs / 1000),
+    );
+    return {
+      allowed,
+      limit: capacity,
+      remaining: Math.max(0, Math.floor(tokens)),
+      resetSeconds,
+      retryAfterSeconds,
+    };
+  }
+
+  private async readState(key: string): Promise<TokenBucketState | null> {
+    const redis = this.redis();
+    if (redis) {
+      try {
+        const raw = await redis.get(key);
+        if (!raw) {
+          return null;
+        }
+        const parsed = JSON.parse(raw) as TokenBucketState;
+        if (
+          typeof parsed?.tokens === 'number' &&
+          typeof parsed?.updatedAt === 'number'
+        ) {
+          return parsed;
+        }
+        return null;
+      } catch {
+        // Fall through to in-process state when Redis is unreachable.
+      }
+    }
+    return this.localBuckets.get(key) ?? null;
+  }
+
+  private async writeState(key: string, state: TokenBucketState): Promise<void> {
+    const redis = this.redis();
+    if (redis) {
+      try {
+        await redis.set(key, JSON.stringify(state), 'EX', STATE_TTL_SECONDS);
+        return;
+      } catch {
+        // Fall through to in-process state when Redis is unreachable.
+      }
+    }
+    this.localBuckets.set(key, state);
+  }
+
+  private redis(): RedisLike | null {
+    if (this.redisClient !== undefined) {
+      return this.redisClient;
+    }
+    try {
+      const candidate = this.configService?.get?.('REDIS_CLIENT') as
+        | RedisLike
+        | undefined;
+      this.redisClient =
+        candidate && typeof candidate.get === 'function' ? candidate : null;
+    } catch {
+      this.redisClient = null;
+    }
+    return this.redisClient;
+  }
+
+  private applyHeaders(
+    res: Record<string, any> | undefined,
+    decision: BucketDecision,
+  ): void {
+    if (!res || typeof res.header !== 'function') {
+      return;
+    }
+    res.header('X-RateLimit-Limit', String(decision.limit));
+    res.header('X-RateLimit-Remaining', String(decision.remaining));
+    res.header(
+      'X-RateLimit-Reset',
+      String(Math.floor(Date.now() / 1000) + decision.resetSeconds),
+    );
+  }
+
+  private throwRateLimitExceeded(decision: BucketDecision): never {
+    throw new HttpException(
+      {
+        statusCode: HttpStatus.TOO_MANY_REQUESTS,
+        message: 'Too Many Requests',
+        retryAfter: decision.retryAfterSeconds,
+      },
+      HttpStatus.TOO_MANY_REQUESTS,
+      {
+        cause: 'rate-limit',
+      },
+    );
+  }
+
+  private async recordViolation(
+    identity: RateLimitIdentity,
+    endpoint: string,
+    limit: number,
+  ): Promise<void> {
+    const entry = {
+      userId: identity.kind === 'user' ? identity.sub : null,
+      role: identity.kind === 'user' ? identity.role : 'anonymous',
+      endpoint,
+      limit,
+      timestamp: new Date().toISOString(),
+    };
+    try {
+      await this.auditService?.logRateLimitViolation?.(entry);
+    } catch {
+      // Auditing must never mask the 429 response.
+    }
+  }
+
+  private endpointOf(req: Record<string, any>): string {
+    const route = req.route?.path ?? req.path ?? req.url ?? '';
+    const method = (req.method ?? 'GET').toString().toUpperCase();
+    const normalized = String(route).split('?')[0].replace(/\/+$/, '') || '/';
+    return `${method} ${normalized}`;
+  }
+
   private identity(req: Record<string, any>): RateLimitIdentity {
     const cached = req[IDENTITY_CACHE_KEY] as RateLimitIdentity | undefined;
     if (cached) {
@@ -116,13 +333,27 @@ export class UserThrottlerGuard extends ThrottlerGuard {
       try {
         const payload = this.jwtService.verify<MaybeJwtPayload>(token);
         if (typeof payload?.sub === 'string' && payload.sub.length > 0) {
-          return { kind: 'user', sub: payload.sub };
+          return {
+            kind: 'user',
+            sub: payload.sub,
+            role: this.resolveRole(payload.role),
+          };
         }
       } catch {
         // Unverifiable token: fall through to the stricter IP bucket.
       }
     }
     return { kind: 'anonymous', ip: this.clientIp(req) };
+  }
+
+  private resolveRole(role: unknown): RateLimitRole {
+    if (typeof role === 'string') {
+      const normalized = role.toLowerCase() as RateLimitRole;
+      if (normalized in this.settings.roleLimits) {
+        return normalized;
+      }
+    }
+    return 'farmer';
   }
 
   private bearerToken(req: Record<string, any>): string | undefined {

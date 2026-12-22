@@ -30,6 +30,8 @@ import { Logger } from 'nestjs-pino';
 import { JsonBigIntInterceptor } from './common/interceptors/json-bigint.interceptor';
 import { UserContextInterceptor } from './common/interceptors/user-context.interceptor';
 import { VersionInterceptor } from './common/interceptors/version.interceptor';
+import { RateLimitGuard } from './common/guards/rate-limit.guard';
+import { RateLimitHeadersInterceptor } from './common/interceptors/rate-limit-headers.interceptor';
 import { ClsService } from 'nestjs-cls';
 import * as cookieParser from 'cookie-parser';
 import * as csrf from 'csurf';
@@ -154,6 +156,15 @@ async function bootstrap() {
     new JsonBigIntInterceptor(),
     new UserContextInterceptor(app.get(ClsService)),
   );
+
+  // Role-based adaptive rate limiting (#1133).
+  // The guard runs after authentication guards (NestJS executes guards in
+  // registration order, with global guards first, so the user/role context is
+  // resolved from the request/JWT payload inside the guard itself).
+  // The interceptor guarantees X-RateLimit-* headers are attached to every
+  // response, including error responses produced by exception filters.
+  app.useGlobalGuards(app.get(RateLimitGuard));
+  app.useGlobalInterceptors(app.get(RateLimitHeadersInterceptor));
 
   app.useGlobalPipes(
     new ValidationPipe({
