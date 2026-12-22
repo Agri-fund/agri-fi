@@ -24,6 +24,7 @@ const DISPUTE_TOPICS = [
 export class SorobanListenerService implements OnModuleInit {
   private readonly rpcServer: rpc.Server;
   private lastProcessedLedger = 0;
+  private readonly processedEventIds = new Set<string>();
 
   constructor(
     private readonly config: ConfigService,
@@ -79,21 +80,86 @@ export class SorobanListenerService implements OnModuleInit {
         return;
       }
 
-      const response = await this.rpcServer.getEvents({
-        startLedger,
-        filters: [{ type: 'contract', contractIds }],
-        limit: 100,
-      });
+      const limit = 100;
+      const maxPages = 10;
+      const events: rpc.Api.EventResponse[] = [];
+      let cursor: string | undefined;
+      let paginationComplete = false;
+      let responseLatestLedger = latestLedger;
 
-      for (const event of response.events) {
-        if (!event.inSuccessfulContractCall) continue;
-        await this.handleEvent(event);
+      for (let page = 0; page < maxPages; page++) {
+        const params: any = {
+          filters: [{ type: 'contract', contractIds }],
+          limit,
+        };
+        if (cursor) params.cursor = cursor;
+        else params.startLedger = startLedger;
+
+        const response = await this.rpcServer.getEvents(params);
+        responseLatestLedger = Math.max(
+          responseLatestLedger,
+          response.latestLedger,
+        );
+        const pageEvents = response.events ?? [];
+        events.push(...pageEvents);
+        if (pageEvents.length < limit) {
+          paginationComplete = true;
+          break;
+        }
+        const lastEvent = pageEvents[pageEvents.length - 1] as any;
+        const nextCursor =
+          (response as any).cursor ??
+          (response as any).pagingToken ??
+          lastEvent?.pagingToken ??
+          lastEvent?.id;
+        if (!nextCursor || String(nextCursor) === cursor) {
+          paginationComplete = false;
+          break;
+        }
+        cursor = String(nextCursor);
       }
 
-      this.lastProcessedLedger = Math.max(
-        this.lastProcessedLedger,
-        response.latestLedger,
-      );
+      const ordered = events
+        .slice()
+        .sort((a, b) =>
+          a.ledger !== b.ledger
+            ? a.ledger - b.ledger
+            : String(a.id).localeCompare(String(b.id)),
+        );
+
+      let maxPersistedLedger = 0;
+      for (const event of ordered) {
+        if (!event.inSuccessfulContractCall) continue;
+        const eventId = `${String(event.id ?? '')}:${String(event.txHash ?? '')}`;
+        if (event.id && this.processedEventIds.has(eventId)) continue;
+        await this.handleEvent(event);
+        if (event.id) {
+          this.processedEventIds.add(eventId);
+          if (this.processedEventIds.size > 1000) {
+            const oldest = this.processedEventIds.values().next().value;
+            if (oldest !== undefined) this.processedEventIds.delete(oldest);
+          }
+        }
+        maxPersistedLedger = Math.max(maxPersistedLedger, event.ledger);
+      }
+
+      if (ordered.length > 0) {
+        this.lastProcessedLedger = Math.max(
+          this.lastProcessedLedger,
+          maxPersistedLedger,
+        );
+        if (paginationComplete) {
+          this.lastProcessedLedger = Math.max(
+            this.lastProcessedLedger,
+            responseLatestLedger,
+          );
+        }
+      } else if (paginationComplete) {
+        this.lastProcessedLedger = Math.max(
+          this.lastProcessedLedger,
+          responseLatestLedger,
+        );
+      }
     } catch (err: any) {
       this.logger.error({ err: err.message }, 'Soroban event poll failed');
     }

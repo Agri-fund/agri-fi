@@ -11,6 +11,7 @@ import InvestmentSection from '@/components/InvestmentSection';
 import DealStats from '@/components/marketplace/DealStats';
 import TraderScorecardCard from '@/components/traders/TraderScorecardCard';
 import AiSummaryCard from '@/components/deals/AiSummaryCard';
+import DealGallery from '@/components/marketplace/DealGallery';
 
 // Heavy client components — loaded as separate chunks that are only fetched
 // when the browser renders this page, not included in the shared JS bundle.
@@ -172,6 +173,12 @@ export default async function DealDetailPage({ params }: { params: { id: string;
   const pct = deal.total_value > 0
     ? Math.min((Number(deal.total_invested) / Number(deal.total_value)) * 100, 100) : 0;
 
+  const galleryImages = deal.gallery_images?.length
+    ? deal.gallery_images
+    : deal.cover_image_url
+      ? [deal.cover_image_url]
+      : [];
+
   // Trader scorecard (#1413) — fetched server-side; failures degrade gracefully.
   let scorecard: TraderScorecard | null = null;
   if (deal.trader_id) {
@@ -201,6 +208,10 @@ export default async function DealDetailPage({ params }: { params: { id: string;
 
           {/* Real-time collaboration presence — Issue #1234 */}
           <CollaborationPresence resourceType="deal" resourceId={deal.id} />
+
+          {galleryImages.length > 0 && (
+            <DealGallery images={galleryImages} commodity={deal.commodity} />
+          )}
 
           {/* Hero card */}
           <div className="card overflow-hidden">

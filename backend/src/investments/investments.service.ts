@@ -13,7 +13,6 @@ import { DataSource, Repository } from 'typeorm';
 import { Investment, InvestmentStatus } from './entities/investment.entity';
 import { RefundAllocation } from './entities/refund-allocation.entity';
 import { RefundAuditEntry } from './entities/refund-audit-entry.entity';
-=======
 import { CreateInvestmentDto } from './dto/create-investment.dto';
 import {
   TradeDeal,
@@ -60,57 +59,6 @@ export interface RefundAllocationResult {
   alreadyApplied: boolean;
 }
 
-export type FundingLimitReasonCode =
-  | 'INSUFFICIENT_AVAILABLE_BALANCE'
-  | 'ANNUAL_CAP_EXCEEDED'
-  | 'COOLING_OFF_ACTIVE'
-  | 'DEAL_NOT_OPEN'
-  | 'INSUFFICIENT_TOKENS'
-  | 'OVER_FUNDING'
-  | 'LOT_SIZE_INVALID';
-
-export interface FundingLimitReason {
-  code: FundingLimitReasonCode;
-  message: string;
-  /** Account-state field the reason is derived from, e.g. `annualCap.remaining`. */
-  accountStateField: string;
-  /** Current value of the referenced account-state field. */
-  currentValue: number | string | null;
-  /** Value the planned amount would produce for the referenced field. */
-  projectedValue: number | string | null;
-  /** Amount (USD) that would still be allowed, when computable. */
-  maxAllowedUsd: number | null;
-}
-
-export interface FundingLimitPlan {
-  allowed: boolean;
-  plannedAmountUsd: number;
-  currency: string;
-  /** Planned amount converted to the account's display currency. */
-  convertedAmount: number;
-  exchangeRate: number;
-  availableBalanceUsd: number;
-  availableBalanceConverted: number;
-  annualCapRemainingUsd: number | null;
-  coolingOffActive: boolean;
-  coolingOffEndsAt: string | null;
-  reasons: FundingLimitReason[];
-  /** Snapshot timestamp of the server state used for this evaluation. */
-  evaluatedAt: string;
-}
-=======
-
-<<<<<<< SEARCH
-  private coolingOffHours(): number {
-    const configured = this.configService.get<string>(
-      'INVESTMENT_COOLING_OFF_HOURS',
-    );
-    const parsed = configured !== undefined ? Number(configured) : NaN;
-    return Number.isFinite(parsed) && parsed > 0
-      ? parsed
-      : DEFAULT_COOLING_OFF_HOURS;
-  }
-=======
   private coolingOffHours(): number {
     const configured = this.configService.get<string>(
       'INVESTMENT_COOLING_OFF_HOURS',
@@ -329,13 +277,7 @@ export interface FundingLimitPlan {
       evaluatedAt,
     };
   }
-=======
 
-<<<<<<< SEARCH
-    this.assertTravelRuleCompliance(dto.amountUsd, dto.complianceData);
-
-    // Load investor to get their wallet address for the XDR
-=======
     this.assertTravelRuleCompliance(dto.amountUsd, dto.complianceData);
 
     // Re-evaluate funding limits against the latest persisted account state
@@ -355,7 +297,6 @@ export interface FundingLimitPlan {
     }
 
     // Load investor to get their wallet address for the XDR
-=======
 
 const STELLAR_TX_HASH_PATTERN = /^[a-f0-9]{64}$/i;
 const TRAVEL_RULE_THRESHOLD_USD = 1000;
@@ -708,7 +649,7 @@ export class InvestmentsService {
     // Update total invested on the trade deal using confirmed investments sum
     const tradeDeal = investment.tradeDeal;
     let becameFunded = false;
-    let previousFundingPercent = this.fundingPercent(
+    const previousFundingPercent = this.fundingPercent(
       Number(tradeDeal.totalInvested ?? 0),
       Number(tradeDeal.totalValue),
     );
@@ -1116,7 +1057,6 @@ export class InvestmentsService {
       };
     });
   }
-=======
 
   async reconcileStateFromEvents(investmentId: string): Promise<Investment> {
     if (!this.eventStore)
@@ -1192,6 +1132,7 @@ export class InvestmentsService {
       deal.escrowSecretKey ?? undefined,
       deal.tokenSymbol,
       investment.tokenAmount,
+      deal.id,
     );
 
     await this.confirmInvestment(

@@ -104,6 +104,7 @@ export interface Deal {
   created_at: string;
   documents?: Document[];
   cover_image_url?: string | null;
+  gallery_images?: string[];
   esg_score?: number | null;
   environmental_score?: number | null;
   social_score?: number | null;
@@ -347,6 +348,11 @@ function normalizeDeal(raw: any): Deal {
     documents: raw.documents,
     milestones: raw.milestones,
     cover_image_url: raw.cover_image_url ?? raw.coverImageUrl ?? null,
+    gallery_images: Array.isArray(raw.gallery_images ?? raw.galleryImages)
+      ? (raw.gallery_images ?? raw.galleryImages).filter(
+          (url: unknown): url is string => typeof url === 'string' && url.length > 0,
+        )
+      : [],
     esg_score:
       raw.esg_score != null
         ? Number(raw.esg_score)
