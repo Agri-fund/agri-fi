@@ -169,12 +169,56 @@ export class AccreditationService {
 
   /**
    * Returns all users with a pending accreditation application (admin review queue).
+   *
+   * The accreditation declaration text is PII (it may contain sensitive
+   * financial disclosures) and is therefore never returned by list queries.
+   * Authorized reviewers must fetch it via `getApplicationForReview`.
    */
   async getPendingApplications(): Promise<User[]> {
-    return this.userRepo.find({
+    const users = await this.userRepo.find({
       where: { accreditationStatus: 'pending' },
       order: { accreditationSubmittedAt: 'ASC' },
     });
+
+    return users.map((user) => this.redactDeclaration(user));
+  }
+
+  /**
+   * Returns the full accreditation application for a single user, including
+   * the raw `accreditationDeclaration` text. Intended only for authorized
+   * compliance reviewers.
+   *
+   * Accessing the declaration text is recorded as an audit log event.
+   */
+  async getApplicationForReview(
+    userId: string,
+    reviewerId: string,
+  ): Promise<User> {
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    if (!user) throw new NotFoundException('User not found.');
+
+    const accessedAt = new Date().toISOString();
+    this.logger.info(
+      {
+        event: 'accreditation.declaration.accessed',
+        reviewerId,
+        targetUserId: user.id,
+        timestamp: accessedAt,
+      },
+      'Accreditation declaration text accessed by reviewer',
+    );
+
+    return user;
+  }
+
+  /**
+   * Strips the raw declaration text from a user record so it can be safely
+   * returned in list responses.
+   */
+  private redactDeclaration(user: User): User {
+    return Object.assign(Object.create(Object.getPrototypeOf(user)), user, {
+      accreditationDeclaration: null,
+    }) as User;
   }
 
   /**
