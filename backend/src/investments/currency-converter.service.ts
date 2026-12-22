@@ -8,6 +8,29 @@ import {
 } from './dto/local-currency-equivalent.dto';
 
 /**
+ * A single exchange rate snapshot shared by every amount in a planner view.
+ * Using one snapshot guarantees all converted amounts are consistent.
+ */
+export interface ExchangeRateSnapshot {
+  currency: SupportedCurrency;
+  rate: number;
+  rateTimestamp: string;
+}
+
+/**
+ * A planner amount converted using a shared rate snapshot.
+ */
+export interface PlannerCurrencyAmount {
+  usdAmount: number;
+  localAmount: number;
+  localCurrency: SupportedCurrency;
+  exchangeRate: number;
+  rateTimestamp: string;
+  formatted: string;
+  formattedWithDisclaimer: string;
+}
+
+/**
  * Service for converting investment amounts to local currencies
  * Integrates with FxRateService to get live exchange rates
  */
@@ -21,14 +44,13 @@ export class CurrencyConverterService {
   }
 
   /**
-   * Convert USD amount to a local currency equivalent
-   * Returns null if conversion fails (invalid currency, rates unavailable, etc.)
+   * Fetch a single exchange rate snapshot for a currency.
+   * Returns null if the currency is unsupported or the rate is invalid.
    */
-  async convertToLocalEquivalent(
-    usdAmount: number,
+  async getRateSnapshot(
     targetCurrency?: SupportedCurrency,
-  ): Promise<LocalCurrencyEquivalentDto | null> {
-    if (!targetCurrency || usdAmount <= 0) {
+  ): Promise<ExchangeRateSnapshot | null> {
+    if (!targetCurrency) {
       return null;
     }
 
@@ -46,7 +68,6 @@ export class CurrencyConverterService {
 
       return {
         currency: targetCurrency,
-        amount: Number((usdAmount * rate).toFixed(2)),
         rate,
         rateTimestamp: new Date().toISOString(),
       };
@@ -56,10 +77,105 @@ export class CurrencyConverterService {
           error: error instanceof Error ? error.message : String(error),
           targetCurrency,
         },
-        'Failed to convert amount to local currency',
+        'Failed to fetch exchange rate snapshot',
       );
       return null;
     }
+  }
+
+  /**
+   * Convert a USD amount using an already-fetched rate snapshot.
+   * Returns null for non-positive amounts or invalid snapshots.
+   */
+  convertWithSnapshot(
+    usdAmount: number,
+    snapshot?: ExchangeRateSnapshot | null,
+  ): LocalCurrencyEquivalentDto | null {
+    if (!snapshot || usdAmount <= 0) {
+      return null;
+    }
+
+    if (!snapshot.rate || snapshot.rate <= 0) {
+      this.logger.warn(
+        { targetCurrency: snapshot.currency, rate: snapshot.rate },
+        'Invalid exchange rate snapshot',
+      );
+      return null;
+    }
+
+    return {
+      currency: snapshot.currency,
+      amount: Number((usdAmount * snapshot.rate).toFixed(2)),
+      rate: snapshot.rate,
+      rateTimestamp: snapshot.rateTimestamp,
+    };
+  }
+
+  /**
+   * Convert USD amount to a local currency equivalent
+   * Returns null if conversion fails (invalid currency, rates unavailable, etc.)
+   */
+  async convertToLocalEquivalent(
+    usdAmount: number,
+    targetCurrency?: SupportedCurrency,
+  ): Promise<LocalCurrencyEquivalentDto | null> {
+    if (!targetCurrency || usdAmount <= 0) {
+      return null;
+    }
+
+    const snapshot = await this.getRateSnapshot(targetCurrency);
+    return this.convertWithSnapshot(usdAmount, snapshot);
+  }
+
+  /**
+   * Convert multiple planner amounts using a single shared rate snapshot so
+   * that every displayed amount uses the same rate and timestamp.
+   * Returns null if the currency is unsupported or rates are unavailable.
+   */
+  async convertPlannerAmounts(
+    amounts: Record<string, number>,
+    targetCurrency?: SupportedCurrency,
+  ): Promise<Record<string, PlannerCurrencyAmount> | null> {
+    if (!targetCurrency) {
+      return null;
+    }
+
+    const snapshot = await this.getRateSnapshot(targetCurrency);
+    if (!snapshot) {
+      return null;
+    }
+
+    const result: Record<string, PlannerCurrencyAmount> = {};
+    for (const [key, amount] of Object.entries(amounts)) {
+      const equivalent = this.convertWithSnapshot(amount, snapshot);
+      if (!equivalent) {
+        continue;
+      }
+
+      const formatted = `${amount} USDC (~${equivalent.amount.toLocaleString()} ${equivalent.currency})`;
+      const dateStr = new Date(equivalent.rateTimestamp).toLocaleString(
+        'en-US',
+        {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          timeZone: 'UTC',
+        },
+      );
+
+      result[key] = {
+        usdAmount: amount,
+        localAmount: equivalent.amount,
+        localCurrency: equivalent.currency,
+        exchangeRate: equivalent.rate,
+        rateTimestamp: equivalent.rateTimestamp,
+        formatted,
+        formattedWithDisclaimer: `${formatted} - Rates updated ${dateStr} UTC`,
+      };
+    }
+
+    return Object.keys(result).length > 0 ? result : null;
   }
 
   /**
@@ -111,15 +227,11 @@ export class CurrencyConverterService {
     netUsd: number,
     localCurrency?: SupportedCurrency,
   ): Promise<FeeBreakdownWithCurrencyDto> {
-    const grossLocal = await this.convertToLocalEquivalent(
-      grossUsd,
-      localCurrency,
-    );
-    const totalFeesLocal = await this.convertToLocalEquivalent(
-      totalFeesUsd,
-      localCurrency,
-    );
-    const netLocal = await this.convertToLocalEquivalent(netUsd, localCurrency);
+    // Use a single rate snapshot so all fee amounts share the same rate/timestamp
+    const snapshot = await this.getRateSnapshot(localCurrency);
+    const grossLocal = this.convertWithSnapshot(grossUsd, snapshot);
+    const totalFeesLocal = this.convertWithSnapshot(totalFeesUsd, snapshot);
+    const netLocal = this.convertWithSnapshot(netUsd, snapshot);
 
     return {
       grossAmountUsd: grossUsd,
@@ -143,12 +255,14 @@ export class CurrencyConverterService {
     }
 
     try {
+      const snapshot = await this.getRateSnapshot(targetCurrency);
+      if (!snapshot) {
+        return null;
+      }
+
       const result: Record<string, number> = {};
       for (const [key, amount] of Object.entries(amounts)) {
-        const localAmount = await this.convertToLocalEquivalent(
-          amount,
-          targetCurrency,
-        );
+        const localAmount = this.convertWithSnapshot(amount, snapshot);
         if (localAmount) {
           result[key] = localAmount.amount;
         }

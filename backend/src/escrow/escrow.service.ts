@@ -29,10 +29,65 @@ import { IdempotencyService } from '../queue/idempotency.service';
 import { Keypair } from '@stellar/stellar-sdk';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { KycService } from '../kyc/kyc.service';
+import { randomUUID } from 'crypto';
 
 interface DealDeliveredPayload {
   tradeDealId: string;
 }
+
+/** #1552 — A single operation shown to the investor before they authorize. */
+export interface StellarPreviewOperation {
+  type: string;
+  asset: string;
+  amount: string;
+  fee: string;
+  source: string;
+  destination: string;
+}
+
+/** #1552 — Result of simulating the previewed transaction. */
+export interface StellarPreviewSimulation {
+  success: boolean;
+  error?: string;
+  /** Estimated fee in stroops (as reported by the simulation). */
+  feeStroops?: string;
+  /** Minimum resource fee in stroops, when available. */
+  minResourceFee?: string;
+  /** Ledger sequence the simulation ran against. */
+  latestLedger?: number;
+}
+
+/** #1552 — Full preview returned to the investor for confirmation. */
+export interface StellarTransactionPreview {
+  previewId: string;
+  expiresAt: string;
+  operations: StellarPreviewOperation[];
+  simulation: StellarPreviewSimulation;
+  /** Deterministic fingerprint of the previewed operations, used to detect changes. */
+  fingerprint: string;
+}
+
+/** #1552 — Raised when a preview is expired or no longer matches the transaction. */
+export class StellarPreviewStaleError extends UnprocessableEntityException {
+  constructor(
+    public readonly code: 'PREVIEW_EXPIRED' | 'PREVIEW_CHANGED',
+    message: string,
+  ) {
+    super({ code, message });
+  }
+}
+
+export interface PreviewTransactionInput {
+  source: string;
+  destination: string;
+  asset: string;
+  amount: string;
+  fee?: string;
+  operationType?: string;
+}
+
+const PREVIEW_TTL_MS = 5 * 60 * 1000;
+=======
 
 @Injectable()
 export class EscrowService {
@@ -612,6 +667,135 @@ export class EscrowService {
       where: { tradeDealId },
       order: { createdAt: 'DESC' },
     });
+  }
+
+  /**
+   * #1552 — Builds and simulates a Stellar transaction so the investor can
+   * review asset, amount, fee, source and destination before authorizing.
+   *
+   * The returned preview carries an id, an expiry and a fingerprint of the
+   * operations. Callers must pass the preview back to
+   * `verifyTransactionPreview` before submitting the final transaction.
+   */
+  async previewTransaction(
+    input: PreviewTransactionInput,
+  ): Promise<StellarTransactionPreview> {
+    const operation: StellarPreviewOperation = {
+      type: input.operationType ?? 'payment',
+      asset: input.asset,
+      amount: input.amount,
+      fee: input.fee ?? '0',
+      source: input.source,
+      destination: input.destination,
+    };
+
+    const fingerprint = this.fingerprintOperations([operation]);
+    const simulation = await this.simulatePreviewOperations([operation]);
+
+    const preview: StellarTransactionPreview = {
+      previewId: randomUUID(),
+      expiresAt: new Date(Date.now() + PREVIEW_TTL_MS).toISOString(),
+      operations: [operation],
+      simulation,
+      fingerprint,
+    };
+
+    this.logger.info(
+      {
+        previewId: preview.previewId,
+        source: operation.source,
+        destination: operation.destination,
+        simulationSuccess: simulation.success,
+      },
+      'Generated Stellar transaction preview',
+    );
+
+    return preview;
+  }
+
+  /**
+   * #1552 — Compares the final transaction against a previously generated
+   * preview. Rejects with `PREVIEW_EXPIRED` when the preview has lapsed and
+   * with `PREVIEW_CHANGED` when the operations no longer match, forcing the
+   * investor to refresh their confirmation.
+   */
+  async verifyTransactionPreview(
+    preview: StellarTransactionPreview,
+    finalOperations: StellarPreviewOperation[],
+  ): Promise<StellarPreviewSimulation> {
+    if (!preview?.previewId || !preview.expiresAt) {
+      throw new StellarPreviewStaleError(
+        'PREVIEW_CHANGED',
+        'A valid transaction preview is required before confirmation.',
+      );
+    }
+
+    if (new Date(preview.expiresAt).getTime() <= Date.now()) {
+      throw new StellarPreviewStaleError(
+        'PREVIEW_EXPIRED',
+        'The transaction preview has expired. Please refresh the preview before confirming.',
+      );
+    }
+
+    const finalFingerprint = this.fingerprintOperations(finalOperations);
+    if (finalFingerprint !== preview.fingerprint) {
+      throw new StellarPreviewStaleError(
+        'PREVIEW_CHANGED',
+        'The transaction has changed since the preview was generated. Please refresh the preview before confirming.',
+      );
+    }
+
+    if (!preview.simulation?.success) {
+      throw new UnprocessableEntityException({
+        code: 'PREVIEW_SIMULATION_FAILED',
+        message:
+          preview.simulation?.error ??
+          'The previewed transaction failed simulation and cannot be submitted.',
+      });
+    }
+
+    return preview.simulation;
+  }
+
+  private fingerprintOperations(
+    operations: StellarPreviewOperation[],
+  ): string {
+    const normalized = operations.map((op) => ({
+      type: op.type,
+      asset: op.asset,
+      amount: op.amount,
+      fee: op.fee,
+      source: op.source,
+      destination: op.destination,
+    }));
+    return JSON.stringify(normalized);
+  }
+
+  private async simulatePreviewOperations(
+    operations: StellarPreviewOperation[],
+  ): Promise<StellarPreviewSimulation> {
+    const simulator = this.stellarService as unknown as {
+      simulateTransaction?: (
+        operations: StellarPreviewOperation[],
+      ) => Promise<StellarPreviewSimulation>;
+    };
+
+    if (typeof simulator.simulateTransaction !== 'function') {
+      return { success: false, error: 'Transaction simulation is unavailable' };
+    }
+
+    try {
+      const result = await simulator.simulateTransaction(operations);
+      if (!result || typeof result.success !== 'boolean') {
+        return { success: false, error: 'Invalid simulation response' };
+      }
+      return result;
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   private recordReleaseOutcome(

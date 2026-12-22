@@ -119,9 +119,11 @@ export class AccreditationController {
   /**
    * GET /accreditation/admin/queue
    * Returns all pending accreditation applications for admin review.
+   * Declaration text is PII and is redacted from this list response; use
+   * GET /accreditation/admin/:userId as a compliance officer to read it.
    */
   @Get('admin/queue')
-  @Roles('admin')
+  @Roles('admin', 'compliance_officer')
   @UseGuards(RolesGuard)
   @ApiOperation({ summary: 'Get pending accreditation applications (admin)' })
   @ApiResponse({ status: 200, description: 'Queue returned.' })
@@ -133,9 +135,41 @@ export class AccreditationController {
       accreditationTier: u.accreditationTier,
       accreditationStatus: u.accreditationStatus,
       accreditationSubmittedAt: u.accreditationSubmittedAt,
-      accreditationDeclaration: u.accreditationDeclaration,
       accreditationDocumentUrl: u.accreditationDocumentUrl,
     }));
+  }
+
+  /**
+   * GET /accreditation/admin/:userId
+   * Returns the full accreditation application, including declaration text,
+   * for authorized compliance reviewers. Access is audit logged.
+   */
+  @Get('admin/:userId')
+  @Roles('compliance_officer')
+  @UseGuards(RolesGuard)
+  @ApiOperation({ summary: 'Get full accreditation application (compliance officer)' })
+  @ApiResponse({ status: 200, description: 'Application returned.' })
+  @ApiResponse({ status: 404, description: 'User not found.' })
+  async getApplication(
+    @Param('userId', ParseUUIDPipe) userId: string,
+    @Request() req: { user: { id: string } },
+  ) {
+    const u = await this.accreditationService.getApplicationForReview(
+      userId,
+      req.user.id,
+    );
+    return {
+      userId: u.id,
+      email: u.email,
+      accreditationTier: u.accreditationTier,
+      accreditationStatus: u.accreditationStatus,
+      accreditationSubmittedAt: u.accreditationSubmittedAt,
+      accreditationApprovedAt: u.accreditationApprovedAt,
+      accreditationExpiresAt: u.accreditationExpiresAt,
+      accreditationRejectionReason: u.accreditationRejectionReason,
+      accreditationDeclaration: u.accreditationDeclaration,
+      accreditationDocumentUrl: u.accreditationDocumentUrl,
+    };
   }
 
   /**
