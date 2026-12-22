@@ -64,7 +64,8 @@ self.addEventListener("activate", (event) => {
           if (
             cacheName !== CACHE_NAME &&
             cacheName !== RUNTIME_CACHE &&
-            cacheName !== API_CACHE
+            cacheName !== API_CACHE &&
+            cacheName !== KYC_UPLOAD_CACHE
           ) {
             console.log("[SW] Deleting old cache:", cacheName);
             return caches.delete(cacheName);
@@ -100,12 +101,26 @@ self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "AGRIFI_SYNC_REQUEST") {
     event.waitUntil(notifyClientsOfSync());
   }
+  if (event.data && event.data.type === "AGRIFI_KYC_UPLOAD_STATE") {
+    // Persist the latest KYC upload progress snapshot so a suspended or
+    // restored tab can resume from real completed bytes instead of zero.
+    event.waitUntil(persistKycUploadState(event.data.payload));
+  }
+  if (event.data && event.data.type === "AGRIFI_KYC_UPLOAD_QUERY") {
+    event.waitUntil(notifyKycUploadState(event.source));
+  }
+  if (event.data && event.data.type === "AGRIFI_KYC_UPLOAD_RESUME") {
+    // Tab restored / reconnected: ask clients to resume pending uploads and
+    // replay any completed-but-unacknowledged chunks.
+    event.waitUntil(notifyClientsOfKycResume(event.data.payload));
+  }
   if (event.data && event.data.type === "CLEAR_CACHE") {
     console.log("[SW] Clear cache command received");
     event.waitUntil(
       Promise.all([
         caches.delete(API_CACHE),
         caches.delete(RUNTIME_CACHE),
+        caches.delete(KYC_UPLOAD_CACHE),
       ]).then(() => {
         console.log("[SW] Caches cleared on logout");
       }),
@@ -115,6 +130,97 @@ self.addEventListener("message", (event) => {
 
 // ── Offline mutation queue helpers ───────────────────────────────────────────
 const SYNC_TAG = "agrifi-offline-sync";
+const KYC_UPLOAD_CACHE = "agri-fi-kyc-uploads-v1";
+const KYC_UPLOAD_STATE_KEY = "/__agrifi__/kyc-upload-state";
+
+// ── KYC upload state persistence helpers ─────────────────────────────────────
+// Upload progress is stored in the Cache API (available to the SW even when
+// the tab is backgrounded or suspended) keyed by a synthetic request URL.
+async function persistKycUploadState(payload) {
+  if (!payload || typeof payload !== "object") return;
+  try {
+    const cache = await caches.open(KYC_UPLOAD_CACHE);
+    const existing = await readKycUploadState();
+    const merged = mergeKycUploadState(existing, payload);
+    await cache.put(
+      KYC_UPLOAD_STATE_KEY,
+      new Response(JSON.stringify(merged), {
+        headers: {
+          "Content-Type": "application/json",
+          "X-AgriFi-Updated-At": String(Date.now()),
+        },
+      }),
+    );
+  } catch (err) {
+    console.warn("[SW] Failed to persist KYC upload state:", err);
+  }
+}
+
+async function readKycUploadState() {
+  try {
+    const cache = await caches.open(KYC_UPLOAD_CACHE);
+    const response = await cache.match(KYC_UPLOAD_STATE_KEY);
+    if (!response) return { uploads: {} };
+    return await response.json();
+  } catch {
+    return { uploads: {} };
+  }
+}
+
+function mergeKycUploadState(existing, incoming) {
+  const base = existing && existing.uploads ? existing : { uploads: {} };
+  const uploads = { ...base.uploads };
+  const incomingUploads = incoming.uploads || {};
+
+  Object.keys(incomingUploads).forEach((id) => {
+    const prev = uploads[id] || {};
+    const next = incomingUploads[id] || {};
+    // Never regress completed bytes: keep the highest observed value so a
+    // restored tab reflects real progress rather than a visual reset.
+    const completedBytes = Math.max(
+      Number(prev.completedBytes) || 0,
+      Number(next.completedBytes) || 0,
+    );
+    uploads[id] = {
+      ...prev,
+      ...next,
+      completedBytes,
+      updatedAt: Date.now(),
+    };
+  });
+
+  return { uploads, updatedAt: Date.now() };
+}
+
+async function notifyKycUploadState(targetClient) {
+  const state = await readKycUploadState();
+  if (targetClient && typeof targetClient.postMessage === "function") {
+    targetClient.postMessage({ type: "AGRIFI_KYC_UPLOAD_STATE", state });
+    return;
+  }
+  const clientList = await self.clients.matchAll({
+    type: "window",
+    includeUncontrolled: true,
+  });
+  clientList.forEach((client) => {
+    client.postMessage({ type: "AGRIFI_KYC_UPLOAD_STATE", state });
+  });
+}
+
+async function notifyClientsOfKycResume(payload) {
+  const state = await readKycUploadState();
+  const clientList = await self.clients.matchAll({
+    type: "window",
+    includeUncontrolled: true,
+  });
+  clientList.forEach((client) => {
+    client.postMessage({
+      type: "AGRIFI_KYC_UPLOAD_RESUME",
+      state,
+      reason: payload && payload.reason ? payload.reason : "restore",
+    });
+  });
+}
 
 async function notifyClientsOfSync() {
   const clientList = await self.clients.matchAll({
@@ -142,6 +248,13 @@ async function registerBackgroundSync() {
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
+
+  // KYC document uploads: never cache, but keep them alive in the background
+  // and report real completed bytes back to the page.
+  if (isKycUploadRequest(url.pathname, request.method)) {
+    event.respondWith(handleKycUploadRequest(event));
+    return;
+  }
 
   // Skip non-GET requests
   if (request.method !== "GET") {
@@ -180,6 +293,75 @@ self.addEventListener("fetch", (event) => {
 // ── Check if API endpoint is cacheable ────────────────────────────────────────
 function isCacheableApiEndpoint(pathname) {
   return CACHEABLE_API_PATTERNS.some((pattern) => pattern.test(pathname));
+}
+
+// ── KYC upload handling ───────────────────────────────────────────────────────
+function isKycUploadRequest(pathname, method) {
+  if (method !== "POST" && method !== "PUT" && method !== "PATCH") {
+    return false;
+  }
+  return /^\/api\/v\d+\/kyc\/(documents|uploads)/.test(pathname);
+}
+
+async function handleKycUploadRequest(event) {
+  const { request } = event;
+  const uploadId =
+    request.headers.get("X-AgriFi-Upload-Id") ||
+    new URL(request.url).searchParams.get("uploadId") ||
+    "anonymous";
+
+  try {
+    const response = await fetch(request);
+
+    if (response.ok) {
+      await persistKycUploadState({
+        uploads: {
+          [uploadId]: {
+            status: "completed",
+            completedBytes:
+              Number(request.headers.get("Content-Length")) || 0,
+          },
+        },
+      });
+    } else {
+      await persistKycUploadState({
+        uploads: {
+          [uploadId]: {
+            status: "failed",
+            retryable: response.status >= 500 || response.status === 429,
+            errorStatus: response.status,
+          },
+        },
+      });
+    }
+
+    return response;
+  } catch (error) {
+    // Network interruption (e.g. tab backgrounded / offline): mark as pending
+    // so the client can retry or resume when connectivity returns.
+    await persistKycUploadState({
+      uploads: {
+        [uploadId]: {
+          status: "pending",
+          retryable: true,
+          error: String(error && error.message ? error.message : error),
+        },
+      },
+    });
+
+    return new Response(
+      JSON.stringify({
+        error: "Upload interrupted",
+        uploadId,
+        retryable: true,
+      }),
+      {
+        status: 503,
+        statusText: "Service Unavailable",
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+  }
 }
 
 // ── Stale-while-revalidate: return cache immediately, update in background ────
@@ -291,6 +473,8 @@ self.addEventListener("sync", (event) => {
     (async () => {
       // Ask every open client to replay the persisted mutation queue
       await notifyClientsOfSync();
+      // Also nudge clients to resume any interrupted KYC uploads
+      await notifyClientsOfKycResume({ reason: "sync" });
 
       // If no client is open, open the app so queued work can be replayed
       const clientList = await self.clients.matchAll({
@@ -307,7 +491,12 @@ self.addEventListener("sync", (event) => {
 // ── Periodic sync (where supported): keep queued work draining ───────────────
 self.addEventListener("periodicsync", (event) => {
   if (event.tag !== SYNC_TAG) return;
-  event.waitUntil(notifyClientsOfSync());
+  event.waitUntil(
+    (async () => {
+      await notifyClientsOfSync();
+      await notifyClientsOfKycResume({ reason: "periodic" });
+    })(),
+  );
 });
 
 // ── Push: display a notification for every incoming push message ─────────────

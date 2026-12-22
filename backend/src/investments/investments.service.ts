@@ -43,11 +43,18 @@ import { WatchlistService } from '../watchlist/watchlist.service';
 import { PricesService } from '../stellar/prices.service';
 import { KycService } from '../kyc/kyc.service';
 import BigNumber from 'bignumber.js';
+import { createHash } from 'crypto';
 
 export interface CreateInvestmentResult {
   investment: Investment;
   unsignedXdr: string;
   feeBreakdown: FeeBreakdown;
+  feeBreakdownVersion: string;
+}
+
+export interface ConfirmInvestmentOptions {
+  /** Version/hash of the fee breakdown the investor reviewed and accepted. */
+  acceptedFeeBreakdownVersion?: string;
 }
 
 export interface RefundAllocationResult {
@@ -203,6 +210,7 @@ export class InvestmentsService {
       investorTier,
       grossAmount: dto.amountUsd,
     });
+    const feeBreakdownVersion = this.feeBreakdownVersion(feeBreakdown);
 
     const investment = await this.dataSource.transaction(async (manager) => {
       // Load and lock the trade deal
@@ -335,7 +343,54 @@ export class InvestmentsService {
     // #902 — Track annual invested total for cap enforcement
     await this.annualCapService?.recordInvestment(investorId, dto.amountUsd);
 
-    return { investment, unsignedXdr, feeBreakdown };
+    return { investment, unsignedXdr, feeBreakdown, feeBreakdownVersion };
+  }
+
+  /**
+   * Deterministic fingerprint of a fee breakdown. Used to detect when the
+   * server-computed breakdown has changed since the investor reviewed it.
+   */
+  private feeBreakdownVersion(breakdown: FeeBreakdown): string {
+    const canonical = JSON.stringify({
+      grossAmount: new BigNumber(breakdown.grossAmount).toFixed(),
+      platformFee: new BigNumber(breakdown.platformFee).toFixed(),
+      netAmount: new BigNumber(breakdown.netAmount).toFixed(),
+      feeRate: new BigNumber(breakdown.feeRate ?? 0).toFixed(),
+      investorTier: breakdown.investorTier ?? null,
+      dealType: breakdown.dealType ?? null,
+    });
+    return createHash('sha256').update(canonical).digest('hex');
+  }
+
+  /**
+   * Recomputes the fee breakdown for an existing investment using the latest
+   * fee rules and returns it together with its version fingerprint.
+   */
+  async getLatestFeeBreakdown(
+    investmentId: string,
+  ): Promise<{ feeBreakdown: FeeBreakdown; feeBreakdownVersion: string }> {
+    const investment = await this.investmentRepo.findOne({
+      where: { id: investmentId },
+      relations: ['tradeDeal', 'investor'],
+    });
+    if (!investment) {
+      throw new NotFoundException('Investment not found.');
+    }
+    if (!investment.tradeDeal) {
+      throw new NotFoundException('Trade deal not found.');
+    }
+    const investorTier = investment.investor
+      ? this.feeCalculatorService.getInvestorTierFromUser(investment.investor)
+      : 'retail';
+    const feeBreakdown = await this.feeCalculatorService.calculateFeeBreakdown({
+      dealType: investment.tradeDeal.commodity,
+      investorTier,
+      grossAmount: Number(investment.amountUsd),
+    });
+    return {
+      feeBreakdown,
+      feeBreakdownVersion: this.feeBreakdownVersion(feeBreakdown),
+    };
   }
 
   // Halt the investor's drip email sequence now they have created their first
@@ -377,6 +432,7 @@ export class InvestmentsService {
     investorId: string,
     investmentId: string,
     stellarTxId: string,
+    options: ConfirmInvestmentOptions = {},
   ): Promise<Investment> {
     if (!STELLAR_TX_HASH_PATTERN.test(stellarTxId)) {
       throw new BadRequestException({
@@ -406,6 +462,29 @@ export class InvestmentsService {
       throw new UnprocessableEntityException({
         code: 'INVALID_STATUS',
         message: 'Only pending investments can be confirmed.',
+      });
+    }
+
+    // #1538 — Confirmation must be based on the latest server-computed fee
+    // breakdown that the investor explicitly accepted. Recompute it now so
+    // fee rule changes between creation and confirmation are caught.
+    const latestBreakdown = await this.getLatestFeeBreakdown(investmentId);
+    if (!options.acceptedFeeBreakdownVersion) {
+      throw new UnprocessableEntityException({
+        code: 'FEE_BREAKDOWN_NOT_ACCEPTED',
+        message:
+          'The latest fee breakdown must be reviewed and accepted before confirming this investment.',
+        feeBreakdown: latestBreakdown.feeBreakdown,
+        feeBreakdownVersion: latestBreakdown.feeBreakdownVersion,
+      });
+    }
+    if (options.acceptedFeeBreakdownVersion !== latestBreakdown.feeBreakdownVersion) {
+      throw new UnprocessableEntityException({
+        code: 'FEE_BREAKDOWN_STALE',
+        message:
+          'The fee breakdown has changed since it was reviewed. Please review and accept the latest breakdown before confirming.',
+        feeBreakdown: latestBreakdown.feeBreakdown,
+        feeBreakdownVersion: latestBreakdown.feeBreakdownVersion,
       });
     }
 
@@ -491,7 +570,11 @@ export class InvestmentsService {
     await this.eventStore?.append(
       investmentId,
       'InvestmentActivated',
-      { stellarTxId },
+      {
+        stellarTxId,
+        feeBreakdown: latestBreakdown.feeBreakdown,
+        feeBreakdownVersion: latestBreakdown.feeBreakdownVersion,
+      },
       investorId,
     );
 

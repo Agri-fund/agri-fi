@@ -57,6 +57,7 @@ import {
   PortfolioVaRStressTestDto,
   SetPortfolioVaRLimitDto,
 } from './dto/portfolio-var.dto';
+import { InvestmentFeeBreakdownDto } from './dto/investment-fee-breakdown.dto';
 
 @ApiTags('investments')
 @ApiBearerAuth('jwt')
@@ -222,6 +223,47 @@ export class InvestmentsController {
       req.user.id,
       id,
       stellarTxId,
+    );
+  }
+
+  /**
+   * Issue #1538 — Visible platform fee breakdown before investment confirmation.
+   * Returns the gross amount, platform fee, net on-chain funding amount,
+   * applicable fee rules and exceptions for a given investment amount/tier.
+   */
+  @Get('fee-breakdown')
+  @ApiOperation({
+    summary:
+      'Preview the platform fee breakdown for an investment amount (#1538)',
+    description:
+      'Returns gross amount, platform fee, net on-chain funding amount, applicable fee rules and exceptions. All amounts are computed with integer arithmetic to avoid rounding drift.',
+  })
+  @ApiQuery({
+    name: 'amountUsd',
+    required: true,
+    description: 'Gross investment amount in USD (decimal string)',
+    example: '1000.00',
+  })
+  @ApiQuery({
+    name: 'tier',
+    required: false,
+    description: 'Investor tier used to resolve fee rules',
+    example: 'standard',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Fee breakdown for the requested amount and tier',
+  })
+  @ApiResponse({ status: 400, description: 'Validation error' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @UseGuards(KycGuard, RolesGuard)
+  @Roles('investor')
+  async getFeeBreakdown(
+    @Query() query: InvestmentFeeBreakdownDto,
+  ) {
+    return this.investmentsService.getFeeBreakdown(
+      query.amountUsd,
+      query.tier,
     );
   }
 

@@ -143,6 +143,21 @@ export default defineConfig({
     },
 
     /**
+     * KYC upload backgrounding/reconnect projects (#1537): tab switches and
+     * network drops must not reset upload progress.
+     */
+    {
+      name: 'kyc-upload-backgrounding',
+      testMatch: ['**/kyc-upload-backgrounding.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        // Backgrounding/reconnect tests rely on service workers and
+        // context.setOffline() to simulate tab switches and dropped networks.
+        serviceWorkers: 'allow',
+      },
+    },
+
+    /**
      * Print visual projects (#1528): portrait and landscape page output.
      */
     {
