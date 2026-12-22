@@ -15,22 +15,41 @@ export interface FeeLineItem {
   type: FeeType;
   description: string;
   ratePercent: number;
-  amount: number; // in USD
+  amount: number; // in USD (major units, derived from minor units)
+  amountMinor: number; // in minor units (cents), exact integer
   effectiveFrom: Date;
+}
+
+/**
+ * Disclosure of the fee rules and exceptions applied to a breakdown
+ */
+export interface FeeRuleDisclosure {
+  feeType: FeeType;
+  description: string;
+  ratePercent: number;
+  effectiveFrom: Date;
+  effectiveTo: Date | null;
+  appliesTo: 'gross' | 'net';
+  exception: string | null;
 }
 
 /**
  * Complete fee breakdown for an investment
  */
 export interface FeeBreakdown {
-  grossAmount: number; // Original investment amount
+  grossAmount: number; // Original investment amount (USD)
+  grossAmountMinor: number; // Original investment amount in minor units (cents)
   platformOriginationFee: FeeLineItem | null;
   platformSuccessFee: FeeLineItem | null; // Estimated based on configuration
   investorEntryFee: FeeLineItem | null;
   earlyExitFee: FeeLineItem | null;
-  totalFees: number;
-  netInvestmentAmount: number; // Amount actually invested after entry fees
+  totalFees: number; // Sum of all fee line items (USD)
+  totalFeesMinor: number; // Sum of all fee line items in minor units (cents)
+  netInvestmentAmount: number; // Amount actually invested after entry fees (USD)
+  netInvestmentAmountMinor: number; // Amount actually invested in minor units (cents)
   breakdown: FeeLineItem[];
+  rules: FeeRuleDisclosure[];
+  exceptions: string[];
 }
 
 /**
@@ -52,14 +71,21 @@ export class FeeCalculatorService {
   ) {}
 
   /**
-   * Calculate complete fee breakdown for an investment
+   * Calculate complete fee breakdown for an investment.
+   *
+   * All arithmetic is performed in integer minor units (cents) so that the
+   * gross, fee, and net amounts always reconcile without floating-point drift.
    */
   async calculateFeeBreakdown(
     config: FeeCalculationConfig,
   ): Promise<FeeBreakdown> {
     const referenceDate = config.referenceDate || new Date();
     const breakdown: FeeLineItem[] = [];
-    let totalFees = 0;
+    const rules: FeeRuleDisclosure[] = [];
+    const exceptions: string[] = [];
+    let totalFeesMinor = 0;
+
+    const grossAmountMinor = this.toMinorUnits(config.grossAmount);
 
     // Get applicable fee configurations
     const fees = await this.getApplicableFees(
@@ -83,17 +109,33 @@ export class FeeCalculatorService {
     for (const feeConfig of fees) {
       if (config.isEarlyExit && feeConfig.feeType !== FeeType.EARLY_EXIT) {
         // Skip non-early-exit fees if this is an early exit
+        exceptions.push(
+          `${this.getDefaultFeeDescription(feeConfig.feeType, feeConfig.investorTier)} is not applied because this is an early exit.`,
+        );
         continue;
       }
 
       if (!config.isEarlyExit && feeConfig.feeType === FeeType.EARLY_EXIT) {
         // Skip early exit fee if this is normal investment
+        exceptions.push(
+          'Early exit penalty fee is not applied because this is a standard investment.',
+        );
         continue;
       }
 
-      const lineItem = this.calculateFeeLineItem(feeConfig, config.grossAmount);
+      const lineItem = this.calculateFeeLineItem(feeConfig, grossAmountMinor);
       breakdown.push(lineItem);
-      totalFees += lineItem.amount;
+      totalFeesMinor += lineItem.amountMinor;
+
+      rules.push({
+        feeType: feeConfig.feeType,
+        description: lineItem.description,
+        ratePercent: feeConfig.ratePercent,
+        effectiveFrom: feeConfig.effectiveFrom,
+        effectiveTo: feeConfig.effectiveTo ?? null,
+        appliesTo: 'gross',
+        exception: null,
+      });
 
       // Categorize by fee type
       switch (feeConfig.feeType) {
@@ -113,18 +155,23 @@ export class FeeCalculatorService {
     }
 
     // Net investment amount = gross - entry fees (only entry fees reduce the amount invested)
-    const investorEntryFeeAmount = investorEntryFee?.amount || 0;
-    const netInvestmentAmount = config.grossAmount - investorEntryFeeAmount;
+    const investorEntryFeeMinor = investorEntryFee?.amountMinor || 0;
+    const netInvestmentAmountMinor = grossAmountMinor - investorEntryFeeMinor;
 
     return {
-      grossAmount: config.grossAmount,
+      grossAmount: this.toMajorUnits(grossAmountMinor),
+      grossAmountMinor,
       platformOriginationFee,
       platformSuccessFee,
       investorEntryFee,
       earlyExitFee,
-      totalFees,
-      netInvestmentAmount,
+      totalFees: this.toMajorUnits(totalFeesMinor),
+      totalFeesMinor,
+      netInvestmentAmount: this.toMajorUnits(netInvestmentAmountMinor),
+      netInvestmentAmountMinor,
       breakdown,
+      rules,
+      exceptions,
     };
   }
 
@@ -158,13 +205,37 @@ export class FeeCalculatorService {
   }
 
   /**
-   * Calculate a single fee line item based on configuration
+   * Convert a major-unit USD amount to integer minor units (cents).
+   * Uses string-based scaling to avoid binary floating-point drift.
+   */
+  private toMinorUnits(amount: number): number {
+    if (!Number.isFinite(amount)) {
+      throw new Error(`Invalid monetary amount: ${amount}`);
+    }
+    return Math.round(Number((amount * 100).toFixed(6)));
+  }
+
+  /**
+   * Convert integer minor units (cents) back to a major-unit USD amount.
+   */
+  private toMajorUnits(amountMinor: number): number {
+    return amountMinor / 100;
+  }
+
+  /**
+   * Calculate a single fee line item based on configuration.
+   * The base amount is supplied in minor units; the result is rounded to the
+   * nearest minor unit using half-up rounding on exact integer arithmetic.
    */
   private calculateFeeLineItem(
     config: FeeConfiguration,
-    baseAmount: number,
+    baseAmountMinor: number,
   ): FeeLineItem {
-    const amount = (baseAmount * config.ratePercent) / 100;
+    const rateBasisPoints = Math.round(config.ratePercent * 100);
+    // amountMinor = baseAmountMinor * ratePercent / 100
+    //             = baseAmountMinor * rateBasisPoints / 10000
+    const numerator = baseAmountMinor * rateBasisPoints;
+    const amountMinor = Math.floor((numerator + 5000) / 10000);
 
     return {
       type: config.feeType,
@@ -172,7 +243,8 @@ export class FeeCalculatorService {
         config.description ||
         this.getDefaultFeeDescription(config.feeType, config.investorTier),
       ratePercent: config.ratePercent,
-      amount: Math.round(amount * 100) / 100, // Round to 2 decimal places
+      amount: this.toMajorUnits(amountMinor),
+      amountMinor,
       effectiveFrom: config.effectiveFrom,
     };
   }

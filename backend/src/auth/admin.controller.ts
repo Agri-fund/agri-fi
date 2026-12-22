@@ -39,6 +39,7 @@ import {
 } from 'class-validator';
 import { Roles } from './decorators/roles.decorator';
 import { RolesGuard } from '../common/guards';
+import { AuditDenied } from '../audit/decorators/audit-denied.decorator';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { TradeDeal } from '../trade-deals/entities/trade-deal.entity';
@@ -160,6 +161,8 @@ export class AdminController {
   }
 
   @Post('dlq/:id/replay')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.dlq.replay')
   @ApiOperation({ summary: 'Replay one escrow dead-letter queue message' })
   @ApiResponse({ status: 200, description: 'Message replay result' })
   @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
@@ -168,6 +171,8 @@ export class AdminController {
   }
 
   @Post('dlq/replay-all')
+  @Roles('admin')
+  @AuditDenied('admin.dlq.replay_all')
   @ApiOperation({ summary: 'Replay all escrow dead-letter queue messages' })
   @ApiResponse({ status: 200, description: 'Bulk replay result' })
   @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
@@ -208,6 +213,8 @@ export class AdminController {
   }
 
   @Post('documents/:id/verify')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.documents.verify')
   @ApiOperation({ summary: 'Approve an uploaded document' })
   @ApiResponse({ status: 200, description: 'Document approved' })
   @ApiResponse({ status: 404, description: 'Document not found' })
@@ -249,6 +256,8 @@ export class AdminController {
   }
 
   @Post('documents/:id/reject')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.documents.reject')
   @ApiOperation({ summary: 'Reject an uploaded document with a reason' })
   @ApiBody({ type: RejectDocumentDto })
   @ApiResponse({ status: 200, description: 'Document rejected' })
@@ -288,6 +297,8 @@ export class AdminController {
   }
 
   @Post('kyc/:userId/approve')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.kyc.approve')
   @ApiOperation({ summary: 'Approve a user KYC submission' })
   @ApiResponse({ status: 200, description: 'KYC approved' })
   @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
@@ -301,6 +312,8 @@ export class AdminController {
   }
 
   @Post('kyc/:userId/reject')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.kyc.reject')
   @ApiOperation({ summary: 'Reject a user KYC submission' })
   @ApiResponse({ status: 200, description: 'KYC rejected' })
   @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
@@ -316,6 +329,8 @@ export class AdminController {
   }
 
   @Patch('kyc/bulk')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.kyc.bulk')
   @ApiOperation({
     summary: 'Bulk approve or reject multiple KYC submissions',
     description:
@@ -386,6 +401,8 @@ export class AdminController {
   }
 
   @Post('kyc/:id/approve-corporate')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.kyc.approve_corporate')
   @ApiOperation({ summary: 'Approve a corporate KYC submission by id' })
   @ApiResponse({ status: 200, description: 'Corporate KYC approved' })
   @ApiResponse({ status: 403, description: 'Forbidden - Admin role required' })
@@ -403,6 +420,8 @@ export class AdminController {
   }
 
   @Post('users/:userId/role')
+  @Roles('admin')
+  @AuditDenied('admin.users.update_role')
   @ApiOperation({ summary: 'Update a user role and invalidate old tokens' })
   @ApiBody({ type: UpdateUserRoleDto })
   async updateUserRole(
@@ -421,6 +440,8 @@ export class AdminController {
 
   @Delete('users/:userId')
   @HttpCode(204)
+  @Roles('admin')
+  @AuditDenied('admin.users.delete')
   @ApiOperation({ summary: 'Soft-delete (deactivate) a user' })
   async deleteUser(
     @Request() req: AuthRequest,
@@ -430,6 +451,8 @@ export class AdminController {
   }
 
   @Post('users/:userId/restore')
+  @Roles('admin')
+  @AuditDenied('admin.users.restore')
   @ApiOperation({ summary: 'Restore a soft-deleted user' })
   async restoreUser(
     @Request() req: AuthRequest,
@@ -439,6 +462,8 @@ export class AdminController {
   }
 
   @Post('freeze-asset')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.freeze_asset')
   @ApiOperation({
     summary:
       'Freeze or unfreeze an investor trustline for a trade asset (AML compliance)',
@@ -530,6 +555,8 @@ export class AdminController {
    * Acceptance criterion: "Admins can trigger manual retries directly from the UI."
    */
   @Post('payments/failed/:id/retry')
+  @Roles('admin')
+  @AuditDenied('admin.payments.retry_failed')
   @ApiOperation({
     summary: 'Trigger a manual retry for a failed escrow payment',
   })
@@ -564,6 +591,8 @@ export class AdminController {
   }
 
   @Post('security/blocks/:id/approve')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.security_blocks.approve')
   @ApiOperation({
     summary: 'Approve a pending /16 subnet block proposed by detection',
   })
@@ -596,6 +625,8 @@ export class AdminController {
   }
 
   @Post('security/blocks/:id/lift')
+  @Roles('admin', 'compliance_officer')
+  @AuditDenied('admin.security_blocks.lift')
   @ApiOperation({ summary: 'Lift (deactivate) a security block' })
   @ApiResponse({ status: 200, description: 'Block lifted' })
   @ApiResponse({ status: 404, description: 'Block not found' })

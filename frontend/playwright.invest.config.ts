@@ -17,7 +17,7 @@ import { defineConfig, devices } from '@playwright/test';
  */
 export default defineConfig({
   testDir: './tests/e2e',
-  testMatch: /(investment-flow|investment-controls)\.spec\.ts$/,
+  testMatch: /(investment-flow|investment-controls|investment-fee-breakdown)\.spec\.ts$/,
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
@@ -37,7 +37,7 @@ export default defineConfig({
     },
     {
       name: 'mobile-portrait',
-      testMatch: /investment-controls\.spec\.ts$/,
+      testMatch: /(investment-controls|investment-fee-breakdown)\.spec\.ts$/,
       use: {
         ...devices['Pixel 7'],
         viewport: { width: 360, height: 800 },
@@ -47,7 +47,7 @@ export default defineConfig({
     },
     {
       name: 'mobile-landscape',
-      testMatch: /investment-controls\.spec\.ts$/,
+      testMatch: /(investment-controls|investment-fee-breakdown)\.spec\.ts$/,
       use: {
         ...devices['Pixel 7 landscape'],
         viewport: { width: 800, height: 360 },

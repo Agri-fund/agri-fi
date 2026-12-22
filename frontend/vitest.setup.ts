@@ -174,6 +174,16 @@ const setOnlineState = (online: boolean) => {
   window.dispatchEvent(event);
 };
 
+// Reset helpers for upload-state persistence tests (KYC upload progress)
+const resetUploadState = () => {
+  indexedDbStores.clear();
+  for (const key of Array.from(localStorageValues.keys())) {
+    if (/upload|kyc|progress|resume/i.test(key)) {
+      localStorageValues.delete(key);
+    }
+  }
+};
+
 Object.assign(globalThis, {
   __setOnlineState: setOnlineState,
   __resetIndexedDB: () => indexedDbStores.clear(),
@@ -184,6 +194,7 @@ Object.assign(globalThis, {
     localStorageMock.removeItem.mockClear();
     localStorageMock.clear.mockClear();
   },
+  __resetUploadState: resetUploadState,
 });
 
 try {
@@ -197,18 +208,87 @@ try {
 
 global.fetch = vi.fn();
 
+// Controllable matchMedia mock so theme and high-contrast queries can be toggled in tests.
+type MediaQueryListener = (event: MediaQueryListEvent) => void;
+
+const mediaQueryState = new Map<string, boolean>();
+const mediaQueryListeners = new Map<string, Set<MediaQueryListener>>();
+
+const matchesMediaQuery = (query: string): boolean => {
+  if (mediaQueryState.has(query)) {
+    return mediaQueryState.get(query)!;
+  }
+  // Default: light theme, no reduced motion, no forced colors / high contrast.
+  if (/prefers-color-scheme:\s*dark/i.test(query)) return false;
+  if (/prefers-contrast:\s*more/i.test(query)) return false;
+  if (/forced-colors:\s*active/i.test(query)) return false;
+  if (/prefers-reduced-motion:\s*reduce/i.test(query)) return false;
+  return false;
+};
+
+const createMediaQueryList = (query: string): MediaQueryList => {
+  const listeners = mediaQueryListeners.get(query) ?? new Set<MediaQueryListener>();
+  mediaQueryListeners.set(query, listeners);
+  const mql = {
+    get matches() {
+      return matchesMediaQuery(query);
+    },
+    media: query,
+    onchange: null as MediaQueryListener | null,
+    addListener: (listener: MediaQueryListener) => {
+      listeners.add(listener);
+    },
+    removeListener: (listener: MediaQueryListener) => {
+      listeners.delete(listener);
+    },
+    addEventListener: (_type: string, listener: MediaQueryListener) => {
+      listeners.add(listener);
+    },
+    removeEventListener: (_type: string, listener: MediaQueryListener) => {
+      listeners.delete(listener);
+    },
+    dispatchEvent: (event: Event) => {
+      listeners.forEach((listener) => listener(event as MediaQueryListEvent));
+      return true;
+    },
+  };
+  return mql as unknown as MediaQueryList;
+};
+
+const setMediaQuery = (query: string, matches: boolean) => {
+  mediaQueryState.set(query, matches);
+  const listeners = mediaQueryListeners.get(query);
+  if (listeners) {
+    const event = { matches, media: query } as MediaQueryListEvent;
+    listeners.forEach((listener) => listener(event));
+  }
+};
+
+const setThemePreference = (theme: "light" | "dark") => {
+  setMediaQuery("(prefers-color-scheme: dark)", theme === "dark");
+  setMediaQuery("(prefers-color-scheme: light)", theme === "light");
+};
+
+const setHighContrastMode = (enabled: boolean) => {
+  setMediaQuery("(prefers-contrast: more)", enabled);
+  setMediaQuery("(forced-colors: active)", enabled);
+};
+
+const resetMediaQueries = () => {
+  mediaQueryState.clear();
+  mediaQueryListeners.clear();
+};
+
 Object.defineProperty(window, "matchMedia", {
   writable: true,
-  value: vi.fn().mockImplementation((query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener: vi.fn(),
-    removeListener: vi.fn(),
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    dispatchEvent: vi.fn(),
-  })),
+  value: vi.fn().mockImplementation((query: string) => createMediaQueryList(query)),
+});
+
+Object.assign(globalThis, {
+  __setMediaQuery: setMediaQuery,
+  __setThemePreference: setThemePreference,
+  __setHighContrastMode: setHighContrastMode,
+  __resetMediaQueries: resetMediaQueries,
 });
 
 vi.mock("@stellar/freighter-api", () => ({
@@ -217,10 +297,60 @@ vi.mock("@stellar/freighter-api", () => ({
   signTransaction: vi.fn(),
 }));
 
+// Fee breakdown fetch helpers: tests can register deterministic fee responses
+// without hitting the network.
+type FeeBreakdownResponse = {
+  grossAmount: string;
+  platformFee: string;
+  netAmount: string;
+  feeRate?: string;
+  tier?: string;
+  exceptions?: string[];
+};
+
+const feeBreakdownResponses = new Map<string, FeeBreakdownResponse>();
+
+const registerFeeBreakdownResponse = (key: string, response: FeeBreakdownResponse) => {
+  feeBreakdownResponses.set(key, response);
+};
+
+const resetFeeBreakdownMocks = () => {
+  feeBreakdownResponses.clear();
+  (global.fetch as unknown as ReturnType<typeof vi.fn>)?.mockReset?.();
+  global.fetch = vi.fn();
+};
+
+const installFeeBreakdownFetchMock = () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const matchKey = Array.from(feeBreakdownResponses.keys()).find((key) => url.includes(key));
+    if (!matchKey) {
+      return new Response(JSON.stringify({ message: "Not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify(feeBreakdownResponses.get(matchKey)), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+  global.fetch = fetchMock as unknown as typeof fetch;
+  return fetchMock;
+};
+
+Object.assign(globalThis, {
+  __registerFeeBreakdownResponse: registerFeeBreakdownResponse,
+  __resetFeeBreakdownMocks: resetFeeBreakdownMocks,
+  __installFeeBreakdownFetchMock: installFeeBreakdownFetchMock,
+});
+
 // Reset offline/date-related state between tests so timezone and connectivity
 // assertions do not leak across test files.
 afterEach(() => {
   onlineState = true;
   indexedDbStores.clear();
   localStorageValues.clear();
+  resetMediaQueries();
+  feeBreakdownResponses.clear();
 });

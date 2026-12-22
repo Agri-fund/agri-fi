@@ -17,6 +17,11 @@ export default defineConfig({
       "src/**/date-only*.{test,spec}.{js,jsx,ts,tsx}",
       "src/**/offline*.{test,spec}.{js,jsx,ts,tsx}",
       "src/**/queue*.{test,spec}.{js,jsx,ts,tsx}",
+      "src/**/status*.{test,spec}.{js,jsx,ts,tsx}",
+      "src/**/kyc*.{test,spec}.{js,jsx,ts,tsx}",
+      "src/**/upload*.{test,spec}.{js,jsx,ts,tsx}",
+      "src/**/fee*.{test,spec}.{js,jsx,ts,tsx}",
+      "src/**/fees*.{test,spec}.{js,jsx,ts,tsx}",
     ],
     coverage: {
       provider: "v8",

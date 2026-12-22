@@ -44,6 +44,11 @@ export class AuditInterceptor implements NestInterceptor {
       req.user?.email ||
       req.headers?.['x-actor-role'] ||
       null;
+    const authorizationDenied =
+      req.authorizationDenied === true ||
+      req.authzDenied === true ||
+      req.authorizationDecision?.allowed === false ||
+      req.authorizationDecision?.denied === true;
 
     const requestDetails = {
       params: this.sanitizeBody(req.params ?? {}),
@@ -74,6 +79,12 @@ export class AuditInterceptor implements NestInterceptor {
         },
         error: (err) => {
           const statusCode = err?.status || err?.statusCode || 500;
+          const denied =
+            authorizationDenied ||
+            statusCode === 401 ||
+            statusCode === 403 ||
+            err?.name === 'ForbiddenException' ||
+            err?.name === 'UnauthorizedException';
           void this.auditService.logEvent({
             actorId,
             actorRole,
@@ -89,6 +100,21 @@ export class AuditInterceptor implements NestInterceptor {
             requestDetails: {
               ...requestDetails,
               error: err?.message || String(err),
+              ...(denied
+                ? {
+                    accessDenied: true,
+                    denialReason:
+                      req.authorizationDecision?.reason ||
+                      err?.message ||
+                      'authorization_denied',
+                    requiredRoles:
+                      req.authorizationDecision?.requiredRoles ?? null,
+                    actorRole,
+                    actorId,
+                    route,
+                    statusCode,
+                  }
+                : {}),
             },
           });
         },

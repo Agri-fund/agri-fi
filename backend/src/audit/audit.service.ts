@@ -81,6 +81,19 @@ export interface AuditExportPackage {
   records: Array<Record<string, any>>;
 }
 
+export interface AuthorizationDeniedEvent {
+  actorId?: string;
+  role?: string;
+  action: string;
+  resourceType?: string;
+  resourceId?: string;
+  reason?: string;
+  accountId?: string;
+  tenantId?: string;
+  ipAddress?: string;
+  details?: Record<string, any>;
+}
+
 const SENSITIVE_KEY_PATTERN =
   /(password|passwd|secret|token|api[_-]?key|private[_-]?key|credential|ssn|social[_-]?security|credit[_-]?card|card[_-]?number|cvv|authorization|cookie|session)/i;
 
@@ -309,6 +322,43 @@ export class AuditService {
    * Record the algorithm suite used to protect a sensitive resource so that
    * quantum-resistance coverage can be verified later.
    */
+  /**
+   * Record a denied authorization attempt so that least-privilege regressions
+   * (missing roles, cross-account or cross-tenant access) remain traceable.
+   */
+  async logAuthorizationDenied(
+    event: AuthorizationDeniedEvent,
+  ): Promise<SystemAuditLog | null> {
+    const {
+      actorId,
+      role,
+      action,
+      resourceType,
+      resourceId,
+      reason,
+      accountId,
+      tenantId,
+      ipAddress,
+      details,
+    } = event;
+
+    return this.logEvent({
+      action: 'authorization.denied',
+      actorId,
+      ipAddress,
+      resourceType,
+      resourceId,
+      metadata: {
+        attemptedAction: action,
+        role: role ?? null,
+        reason: reason ?? 'forbidden',
+        accountId: accountId ?? null,
+        tenantId: tenantId ?? null,
+        ...(details || {}),
+      },
+    } as Partial<SystemAuditLog>);
+  }
+
   async logCryptoSuite(
     resourceType: string,
     resourceId: string,

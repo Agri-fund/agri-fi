@@ -35,25 +35,60 @@ const config: Config = {
         border: 'hsl(var(--color-border) / <alpha-value>)',
         foreground: 'hsl(var(--color-text) / <alpha-value>)',
         'muted-foreground': 'hsl(var(--color-muted-text) / <alpha-value>)',
+        // #1531 — Status colors are driven by CSS custom properties so light,
+        // dark and high-contrast themes expose the same semantic states with
+        // WCAG AA (>= 4.5:1) contrast. Never render these as the sole signal:
+        // always pair them with a shape/icon and a text label (see `status`).
         success: {
           DEFAULT: 'hsl(var(--color-success) / <alpha-value>)',
           foreground: 'hsl(var(--color-success-foreground) / <alpha-value>)',
           muted: 'hsl(var(--color-success-muted) / <alpha-value>)',
+          border: 'hsl(var(--color-success-border) / <alpha-value>)',
         },
         warning: {
           DEFAULT: 'hsl(var(--color-warning) / <alpha-value>)',
           foreground: 'hsl(var(--color-warning-foreground) / <alpha-value>)',
           muted: 'hsl(var(--color-warning-muted) / <alpha-value>)',
+          border: 'hsl(var(--color-warning-border) / <alpha-value>)',
         },
         danger: {
           DEFAULT: 'hsl(var(--color-danger) / <alpha-value>)',
           foreground: 'hsl(var(--color-danger-foreground) / <alpha-value>)',
           muted: 'hsl(var(--color-danger-muted) / <alpha-value>)',
+          border: 'hsl(var(--color-danger-border) / <alpha-value>)',
         },
         info: {
           DEFAULT: 'hsl(var(--color-info) / <alpha-value>)',
           foreground: 'hsl(var(--color-info-foreground) / <alpha-value>)',
           muted: 'hsl(var(--color-info-muted) / <alpha-value>)',
+          border: 'hsl(var(--color-info-border) / <alpha-value>)',
+        },
+        // Neutral is a first-class status (e.g. "unknown" / "pending") so every
+        // state has an equivalent token across themes.
+        neutral: {
+          DEFAULT: 'hsl(var(--color-neutral) / <alpha-value>)',
+          foreground: 'hsl(var(--color-neutral-foreground) / <alpha-value>)',
+          muted: 'hsl(var(--color-neutral-muted) / <alpha-value>)',
+          border: 'hsl(var(--color-neutral-border) / <alpha-value>)',
+        },
+        // Semantic status aliases: identical state names in light, dark and
+        // high-contrast themes, resolved through the CSS variables above.
+        status: {
+          success: 'hsl(var(--color-success) / <alpha-value>)',
+          'success-foreground': 'hsl(var(--color-success-foreground) / <alpha-value>)',
+          'success-muted': 'hsl(var(--color-success-muted) / <alpha-value>)',
+          warning: 'hsl(var(--color-warning) / <alpha-value>)',
+          'warning-foreground': 'hsl(var(--color-warning-foreground) / <alpha-value>)',
+          'warning-muted': 'hsl(var(--color-warning-muted) / <alpha-value>)',
+          danger: 'hsl(var(--color-danger) / <alpha-value>)',
+          'danger-foreground': 'hsl(var(--color-danger-foreground) / <alpha-value>)',
+          'danger-muted': 'hsl(var(--color-danger-muted) / <alpha-value>)',
+          info: 'hsl(var(--color-info) / <alpha-value>)',
+          'info-foreground': 'hsl(var(--color-info-foreground) / <alpha-value>)',
+          'info-muted': 'hsl(var(--color-info-muted) / <alpha-value>)',
+          neutral: 'hsl(var(--color-neutral) / <alpha-value>)',
+          'neutral-foreground': 'hsl(var(--color-neutral-foreground) / <alpha-value>)',
+          'neutral-muted': 'hsl(var(--color-neutral-muted) / <alpha-value>)',
         },
         brand: {
           50:  '#f0fdf4',
@@ -106,6 +141,30 @@ const config: Config = {
         '2xl': '1rem',
         '3xl': '1.5rem',
         '4xl': '2rem',
+      },
+      // #1531 — Non-color status affordances. Status indicators must pair a
+      // color with a shape and a text label so meaning never relies on color
+      // alone (WCAG 1.4.1). These tokens keep the shape vocabulary consistent
+      // across light, dark and high-contrast themes.
+      ringWidth: {
+        status: '2px',
+      },
+      ringOffsetWidth: {
+        status: '2px',
+      },
+      outlineWidth: {
+        status: '2px',
+      },
+      spacing: {
+        'status-dot': '0.625rem',
+        'status-icon': '1rem',
+      },
+      // Minimum hit area for status badges so labels stay legible at 200% zoom.
+      minHeight: {
+        status: '1.5rem',
+      },
+      minWidth: {
+        status: '1.5rem',
       },
     },
   },
