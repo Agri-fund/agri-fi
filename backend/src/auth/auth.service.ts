@@ -474,8 +474,60 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   private issueTokenPair(
     user: User,
     familyId: string = randomUUID(),
+    sessionStartedAt?: number,
   ): { accessToken: string; refreshToken: string } {
-    return this.tokenService.issueTokenPair(user, familyId);
+    const lifetime = this.getSessionAbsoluteLifetimeSeconds(user.role);
+    return this.tokenService.issueTokenPair(
+      user,
+      familyId,
+      sessionStartedAt,
+      lifetime,
+    );
+  }
+
+  /**
+   * Absolute session lifetime (seconds) for a role. Overrides use
+   * SESSION_ABSOLUTE_LIFETIME_<ROLE>_SECONDS, then
+   * SESSION_ABSOLUTE_LIFETIME_SECONDS, and default to 30 days.
+   */
+  getSessionAbsoluteLifetimeSeconds(role?: string): number {
+    const defaultLifetime = 30 * 24 * 60 * 60;
+    const parse = (value: unknown): number | null => {
+      const parsed = typeof value === 'string' ? Number(value) : NaN;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    };
+    if (role) {
+      const roleKey = `SESSION_ABSOLUTE_LIFETIME_${role
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '_')}_SECONDS`;
+      const roleValue = parse(this.configService.get<string>(roleKey));
+      if (roleValue !== null) return roleValue;
+    }
+    return (
+      parse(
+        this.configService.get<string>('SESSION_ABSOLUTE_LIFETIME_SECONDS'),
+      ) ?? defaultLifetime
+    );
+  }
+
+  private async auditSessionEvent(
+    action: string,
+    user: User,
+    metadata: Record<string, unknown>,
+  ): Promise<void> {
+    if (!this.auditService) return;
+    try {
+      await this.auditService.logEvent({
+        action,
+        actorId: user.id,
+        actorRole: user.role,
+        resourceType: 'session',
+        resourceId: user.id,
+        metadata,
+      } as any);
+    } catch (err: any) {
+      this.loggerWarn('auditSessionEvent failed', err);
+    }
   }
 
   /** Secure cookie options for JWT tokens */
@@ -854,6 +906,40 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       throw new UnauthorizedException('Token no longer valid.');
     }
 
+    const now = Math.floor(Date.now() / 1000);
+    const lifetime = this.getSessionAbsoluteLifetimeSeconds(user.role);
+    const sessionStartedAt = payload.sessionStartedAt ?? payload.iat;
+
+    if (sessionStartedAt !== undefined && now - sessionStartedAt >= lifetime) {
+      if (familyId) {
+        await this.tokenService.revokeTokenFamily(familyId);
+      }
+      await this.auditSessionEvent('auth.session.expired', user, {
+        reason: 'absolute_lifetime_exceeded',
+        role: user.role,
+        sessionStartedAt,
+        lifetimeSeconds: lifetime,
+      });
+      throw new UnauthorizedException('Session expired. Please sign in again.');
+    }
+
+    if (
+      payload.sessionLifetimeSeconds !== undefined &&
+      payload.sessionLifetimeSeconds !== lifetime
+    ) {
+      if (familyId) {
+        await this.tokenService.revokeTokenFamily(familyId);
+      }
+      await this.auditSessionEvent('auth.session.policy_changed', user, {
+        role: user.role,
+        previousLifetimeSeconds: payload.sessionLifetimeSeconds,
+        lifetimeSeconds: lifetime,
+      });
+      throw new UnauthorizedException(
+        'Session lifetime policy changed. Please sign in again.',
+      );
+    }
+
     if (jti) {
       const alreadyRotated =
         await this.tokenBlocklistService.isRefreshTokenRotated(jti);
@@ -875,7 +961,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       await this.tokenService.markRefreshTokenRotated(payload);
     }
 
-    return this.issueTokenPair(user, familyId);
+    return this.issueTokenPair(user, familyId, sessionStartedAt ?? now);
   }
 
   // ── logout & token revocation ──────────────────────────────────────────────
@@ -2162,8 +2248,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     }
 
     // Issue JWT
-    const { accessToken, refreshToken } =
-      this.tokenService.issueTokenPair(user);
+    const { accessToken, refreshToken } = this.issueTokenPair(user);
 
     return { accessToken, refreshToken, publicKey: clientPublicKey };
   }

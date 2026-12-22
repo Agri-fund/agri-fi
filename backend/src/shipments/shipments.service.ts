@@ -116,7 +116,11 @@ export class ShipmentsService {
 
       let signerSecret = this.config.get<string>('STELLAR_PLATFORM_SECRET', '');
       if (deal.escrowSecretKey) {
-        signerSecret = this.stellarService.decryptSecret(deal.escrowSecretKey);
+        signerSecret = this.stellarService.decryptDealSecret(
+          deal.escrowSecretKey,
+          'escrow',
+          deal.id,
+        );
       }
 
       const stellarTxId = await this.stellarService.recordMemo(

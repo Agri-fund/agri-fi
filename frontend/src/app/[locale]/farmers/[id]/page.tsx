@@ -2,6 +2,7 @@ import { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
 import { getTranslations } from 'next-intl/server';
+import ProgressiveImage from '@/components/ui/ProgressiveImage';
 
 export const dynamic = 'force-dynamic';
 
@@ -21,6 +22,8 @@ interface PublicUserProfile {
   activeDeals: number;
   reputationScore: number;
   onTimeRepaymentRate: number;
+  avatarUrl?: string | null;
+  coverImageUrl?: string | null;
 }
 
 // ─── Data fetching ────────────────────────────────────────────────────────────
@@ -224,20 +227,47 @@ export default async function FarmerProfilePage({
           className="rounded-3xl border border-slate-200 bg-white shadow-sm overflow-hidden"
         >
           {/* Cover banner */}
-          <div
-            className="h-28 sm:h-36 bg-gradient-to-br from-emerald-500 to-teal-600"
-            aria-hidden="true"
-          />
+          {profile.coverImageUrl ? (
+            <ProgressiveImage
+              src={profile.coverImageUrl}
+              alt={`${profile.country} farmer cover photo`}
+              fill
+              priority
+              sizes="(max-width: 640px) 100vw, 1024px"
+              aspectRatio="16 / 5"
+              containerClassName="w-full"
+              className="object-cover"
+              fallbackText="Cover image unavailable"
+            />
+          ) : (
+            <div
+              className="h-28 sm:h-36 bg-gradient-to-br from-emerald-500 to-teal-600"
+              aria-hidden="true"
+            />
+          )}
 
           <div className="px-6 pb-6 -mt-12 sm:-mt-14 flex flex-col sm:flex-row sm:items-end sm:gap-6">
             {/* Avatar */}
-            <div
-              className="w-20 h-20 sm:w-24 sm:h-24 rounded-full border-4 border-white bg-emerald-100 flex items-center justify-center text-3xl sm:text-4xl shrink-0 shadow"
-              role="img"
-              aria-label={t('hero.avatarAlt', { country: profile.country })}
-            >
-              🧑‍🌾
-            </div>
+            {profile.avatarUrl ? (
+              <ProgressiveImage
+                src={profile.avatarUrl}
+                alt={t('hero.avatarAlt', { country: profile.country })}
+                fill
+                priority
+                sizes="96px"
+                containerClassName="w-20 h-20 sm:w-24 sm:h-24 rounded-full border-4 border-white bg-emerald-100 shrink-0 shadow"
+                className="object-cover"
+                fallbackText="Avatar unavailable"
+              />
+            ) : (
+              <div
+                className="w-20 h-20 sm:w-24 sm:h-24 rounded-full border-4 border-white bg-emerald-100 flex items-center justify-center text-3xl sm:text-4xl shrink-0 shadow"
+                role="img"
+                aria-label={t('hero.avatarAlt', { country: profile.country })}
+              >
+                🧑‍🌾
+              </div>
+            )}
 
             <div className="mt-4 sm:mt-0 flex-1 min-w-0">
               <h1

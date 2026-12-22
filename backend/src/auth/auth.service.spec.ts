@@ -20,6 +20,7 @@ import { QueueService } from '../queue/queue.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { OfacSanctionsCheckService } from './utils/ofac-sanctions-check';
 import { TokenBlocklistService } from './token-blocklist.service';
+import { TokenService } from './token.service';
 import { SecurityThreatService } from './security-threat.service';
 
 const mockUser = (): User => ({
@@ -78,8 +79,12 @@ describe('AuthService', () => {
       decode: jest.fn(),
     };
     configService = { get: jest.fn() };
-    notificationsService = { sendEmail: jest.fn().mockResolvedValue(undefined) };
-    ofacSanctionsCheck = { isAddressSanctioned: jest.fn().mockResolvedValue(false) };
+    notificationsService = {
+      sendEmail: jest.fn().mockResolvedValue(undefined),
+    };
+    ofacSanctionsCheck = {
+      isAddressSanctioned: jest.fn().mockResolvedValue(false),
+    };
     tokenBlocklistService = {
       isTokenFamilyRevoked: jest.fn().mockResolvedValue(false),
       isRefreshTokenRotated: jest.fn().mockResolvedValue(false),
@@ -106,6 +111,7 @@ describe('AuthService', () => {
         { provide: NotificationsService, useValue: notificationsService },
         { provide: OfacSanctionsCheckService, useValue: ofacSanctionsCheck },
         { provide: TokenBlocklistService, useValue: tokenBlocklistService },
+        TokenService,
         { provide: SecurityThreatService, useValue: securityThreat },
       ],
     }).compile();
@@ -139,7 +145,11 @@ describe('AuthService', () => {
 
   describe('loginWithGoogle', () => {
     it('links Google to an existing investor account', async () => {
-      const user = { ...mockUser(), role: 'investor' as const, googleSubject: null };
+      const user = {
+        ...mockUser(),
+        role: 'investor' as const,
+        googleSubject: null,
+      };
       userRepo.findOne.mockResolvedValueOnce(null).mockResolvedValueOnce(user);
       userRepo.save.mockResolvedValue(user);
 
@@ -546,7 +556,9 @@ describe('AuthService', () => {
     });
 
     it('rejects refresh when token type is not refresh', async () => {
-      jwtService.verify = jest.fn().mockReturnValue({ ...basePayload, typ: 'access' });
+      jwtService.verify = jest
+        .fn()
+        .mockReturnValue({ ...basePayload, typ: 'access' });
       userRepo.findOne.mockResolvedValue(mockUser());
 
       await expect(service.refresh('access-token')).rejects.toThrow(
@@ -571,13 +583,107 @@ describe('AuthService', () => {
         'Invalid or expired refresh token.',
       );
     });
+
+    it('allows refresh just before the absolute lifetime ends', async () => {
+      const user = mockUser();
+      userRepo.findOne.mockResolvedValue(user);
+      configService.get.mockImplementation((key: string, def?: unknown) =>
+        key === 'SESSION_ABSOLUTE_LIFETIME_FARMER_SECONDS' ? '3600' : def,
+      );
+      const now = Math.floor(Date.now() / 1000);
+      jwtService.verify = jest.fn().mockReturnValue({
+        ...basePayload,
+        sessionStartedAt: now - 3599,
+        sessionLifetimeSeconds: 3600,
+      });
+
+      await expect(
+        service.refresh('near-lifetime-token'),
+      ).resolves.toBeDefined();
+      expect(tokenBlocklistService.revokeTokenFamily).not.toHaveBeenCalled();
+    });
+
+    it('rejects refresh beyond the absolute lifetime and audits the expiry', async () => {
+      const user = mockUser();
+      userRepo.findOne.mockResolvedValue(user);
+      const auditService = { logEvent: jest.fn().mockResolvedValue(undefined) };
+      (service as any).auditService = auditService;
+      configService.get.mockImplementation((key: string, def?: unknown) =>
+        key === 'SESSION_ABSOLUTE_LIFETIME_FARMER_SECONDS' ? '3600' : def,
+      );
+      const now = Math.floor(Date.now() / 1000);
+      jwtService.verify = jest.fn().mockReturnValue({
+        ...basePayload,
+        sessionStartedAt: now - 3601,
+        sessionLifetimeSeconds: 3600,
+      });
+
+      await expect(service.refresh('expired-session-token')).rejects.toThrow(
+        'Session expired',
+      );
+      expect(tokenBlocklistService.revokeTokenFamily).toHaveBeenCalledWith(
+        'family-1',
+        expect.any(Number),
+      );
+      expect(auditService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'auth.session.expired',
+          actorId: user.id,
+          metadata: expect.objectContaining({
+            reason: 'absolute_lifetime_exceeded',
+            lifetimeSeconds: 3600,
+          }),
+        }),
+      );
+    });
+
+    it('revokes refresh tokens issued under a different lifetime policy', async () => {
+      const user = mockUser();
+      userRepo.findOne.mockResolvedValue(user);
+      const auditService = { logEvent: jest.fn().mockResolvedValue(undefined) };
+      (service as any).auditService = auditService;
+      configService.get.mockImplementation((key: string, def?: unknown) =>
+        key === 'SESSION_ABSOLUTE_LIFETIME_FARMER_SECONDS' ? '1800' : def,
+      );
+      const now = Math.floor(Date.now() / 1000);
+      jwtService.verify = jest.fn().mockReturnValue({
+        ...basePayload,
+        sessionStartedAt: now - 60,
+        sessionLifetimeSeconds: 3600,
+      });
+
+      await expect(service.refresh('old-policy-token')).rejects.toThrow(
+        'Session lifetime policy changed',
+      );
+      expect(tokenBlocklistService.revokeTokenFamily).toHaveBeenCalledWith(
+        'family-1',
+        expect.any(Number),
+      );
+      expect(auditService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'auth.session.policy_changed',
+          metadata: expect.objectContaining({
+            previousLifetimeSeconds: 3600,
+            lifetimeSeconds: 1800,
+          }),
+        }),
+      );
+    });
   });
 
   describe('verifyEmail', () => {
     it('verifies email when token is valid', async () => {
-      const user = { ...mockUser(), isEmailVerified: false, emailVerificationToken: 'tok' };
+      const user = {
+        ...mockUser(),
+        isEmailVerified: false,
+        emailVerificationToken: 'tok',
+      };
       userRepo.findOne.mockResolvedValue(user);
-      userRepo.save.mockResolvedValue({ ...user, isEmailVerified: true, emailVerificationToken: null });
+      userRepo.save.mockResolvedValue({
+        ...user,
+        isEmailVerified: true,
+        emailVerificationToken: null,
+      });
 
       const result = await service.verifyEmail('tok');
 
@@ -671,7 +777,10 @@ describe('AuthService', () => {
       userRepo.findOne.mockResolvedValue(user);
       userRepo.save.mockResolvedValue(user);
 
-      const result = await service.login({ email: user.email, password: 'correctpw' });
+      const result = await service.login({
+        email: user.email,
+        password: 'correctpw',
+      });
 
       expect(result.accessToken).toBe('token');
       expect(result.refreshToken).toBe('token');
@@ -688,7 +797,10 @@ describe('AuthService', () => {
     });
 
     it('requires captcha when security threat flags captchaRequired', async () => {
-      securityThreat.checkLogin.mockResolvedValue({ action: 'allow', captchaRequired: true });
+      securityThreat.checkLogin.mockResolvedValue({
+        action: 'allow',
+        captchaRequired: true,
+      });
 
       await expect(
         service.login({ email: 'captcha@example.com', password: 'pw' }),
@@ -761,7 +873,9 @@ describe('AuthService', () => {
       const user = mockUser();
       userRepo.findOne.mockResolvedValue(user);
       userRepo.save.mockResolvedValue(user);
-      jwtService.decode.mockReturnValue({ exp: Math.floor(Date.now() / 1000) + 100 });
+      jwtService.decode.mockReturnValue({
+        exp: Math.floor(Date.now() / 1000) + 100,
+      });
 
       const result = await service.logout('uuid-1', 'some-token');
 
@@ -798,9 +912,14 @@ describe('AuthService', () => {
       userRepo.findOne.mockResolvedValue(user);
       userRepo.save.mockResolvedValue(user);
 
-      const result = await service.linkWallet('uuid-1', 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37');
+      const result = await service.linkWallet(
+        'uuid-1',
+        'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37',
+      );
 
-      expect(result.walletAddress).toBe('GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37');
+      expect(result.walletAddress).toBe(
+        'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37',
+      );
     });
 
     it('throws BadRequestException for sanctioned address', async () => {
@@ -808,16 +927,19 @@ describe('AuthService', () => {
       userRepo.findOne.mockResolvedValue(user);
       ofacSanctionsCheck.isAddressSanctioned.mockResolvedValue(true);
 
-      await expect(
-        service.linkWallet('uuid-1', 'BADADDRESS'),
-      ).rejects.toThrow(BadRequestException);
+      await expect(service.linkWallet('uuid-1', 'BADADDRESS')).rejects.toThrow(
+        BadRequestException,
+      );
     });
 
     it('throws NotFoundException when user not found', async () => {
       userRepo.findOne.mockResolvedValue(null);
 
       await expect(
-        service.linkWallet('nope', 'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37'),
+        service.linkWallet(
+          'nope',
+          'GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37',
+        ),
       ).rejects.toThrow(NotFoundException);
     });
   });
@@ -1010,7 +1132,11 @@ describe('AuthService', () => {
     it('updates role and bumps tokenVersion', async () => {
       const user = mockUser();
       userRepo.findOne.mockResolvedValue(user);
-      userRepo.save.mockResolvedValue({ ...user, role: 'trader', tokenVersion: 1 });
+      userRepo.save.mockResolvedValue({
+        ...user,
+        role: 'trader',
+        tokenVersion: 1,
+      });
 
       const result = await service.updateUserRole('uuid-1', 'trader');
 
@@ -1055,7 +1181,10 @@ describe('AuthService', () => {
     });
 
     it('restores a soft-deleted user', async () => {
-      userRepo.findOne.mockResolvedValue({ ...mockUser(), deletedAt: new Date() });
+      userRepo.findOne.mockResolvedValue({
+        ...mockUser(),
+        deletedAt: new Date(),
+      });
       userRepo.restore.mockResolvedValue(undefined);
 
       await expect(service.restoreUser('uuid-1', 'admin-id')).resolves.toEqual({
@@ -1072,7 +1201,10 @@ describe('AuthService', () => {
     });
 
     it('rejects login for a deactivated account', async () => {
-      userRepo.findOne.mockResolvedValue({ ...mockUser(), deletedAt: new Date() });
+      userRepo.findOne.mockResolvedValue({
+        ...mockUser(),
+        deletedAt: new Date(),
+      });
       await expect(
         service.login({ email: 'a@b.com', password: 'x' } as any),
       ).rejects.toThrow('Account deactivated');
@@ -1113,7 +1245,9 @@ describe('AuthService', () => {
 
       service.setRedisClient(mockRedis);
       const clientKeypair = Keypair.random();
-      const res = await service.generateSep10Challenge(clientKeypair.publicKey());
+      const res = await service.generateSep10Challenge(
+        clientKeypair.publicKey(),
+      );
 
       expect(res.transactionXdr).toBeDefined();
       expect(mockRedis.setEx).toHaveBeenCalledWith(
@@ -1139,8 +1273,6 @@ describe('AuthService', () => {
 
     it('throws ServiceUnavailableException when Redis is down during validation', async () => {
       service.setRedisClient(null);
-      const clientKeypair = Keypair.random();
-      const serverKeypair = Keypair.random();
 
       // Build a valid envelope structure
       const tx = new Transaction(
@@ -1149,7 +1281,9 @@ describe('AuthService', () => {
       );
 
       // When Redis is down, validation must fail closed
-      await expect(service.validateSep10Response(tx.toEnvelope().toXDR('base64'))).rejects.toThrow();
+      await expect(
+        service.validateSep10Response(tx.toEnvelope().toXDR('base64')),
+      ).rejects.toThrow();
     });
 
     it('throws UnauthorizedException if challenge not in Redis or expired', async () => {
@@ -1204,11 +1338,18 @@ describe('AuthService', () => {
       // Instance 1 generates the challenge
       service.setRedisClient(sharedRedisClient);
       const clientKeypair = Keypair.random();
-      const challenge = await service.generateSep10Challenge(clientKeypair.publicKey());
-      expect(sharedRedisStore.has(`sep10:challenge:${clientKeypair.publicKey()}`)).toBe(true);
+      const challenge = await service.generateSep10Challenge(
+        clientKeypair.publicKey(),
+      );
+      expect(
+        sharedRedisStore.has(`sep10:challenge:${clientKeypair.publicKey()}`),
+      ).toBe(true);
 
       // Client signs the challenge
-      const clientTx = new Transaction(challenge.transactionXdr, Networks.TESTNET);
+      const clientTx = new Transaction(
+        challenge.transactionXdr,
+        Networks.TESTNET,
+      );
       clientTx.sign(clientKeypair);
 
       // Instance 2 (simulate by another service or resetting internal state)
@@ -1223,7 +1364,9 @@ describe('AuthService', () => {
       expect(result.publicKey).toBe(clientKeypair.publicKey());
 
       // Challenge is deleted from Redis (single-use)
-      expect(sharedRedisStore.has(`sep10:challenge:${clientKeypair.publicKey()}`)).toBe(false);
+      expect(
+        sharedRedisStore.has(`sep10:challenge:${clientKeypair.publicKey()}`),
+      ).toBe(false);
     });
   });
 
@@ -1237,12 +1380,18 @@ describe('AuthService', () => {
     });
 
     it('successfully revokes session, increments tokenVersion and clears revokeToken', async () => {
-      const user = { ...mockUser(), tokenVersion: 1, revokeToken: 'valid-revoke-token' };
+      const user = {
+        ...mockUser(),
+        tokenVersion: 1,
+        revokeToken: 'valid-revoke-token',
+      };
       userRepo.findOne.mockResolvedValue(user);
       userRepo.save.mockImplementation(async (u) => u);
 
       const res = await service.revokeSession('valid-revoke-token');
-      expect(res.message).toBe('All sessions have been revoked. Please log in again.');
+      expect(res.message).toBe(
+        'All sessions have been revoked. Please log in again.',
+      );
       expect(userRepo.save).toHaveBeenCalledWith(
         expect.objectContaining({
           tokenVersion: 2,
@@ -1254,14 +1403,28 @@ describe('AuthService', () => {
 
   describe('rejectKyc', () => {
     it('rejects KYC submission and emits email.notification with type kyc_rejected and reason', async () => {
-      const user = { ...mockUser(), id: 'user-kyc-1', email: 'applicant@example.com', kycStatus: 'pending' };
-      const submission = { id: 'sub-1', userId: 'user-kyc-1', status: 'pending', rejectionReason: null };
+      const user = {
+        ...mockUser(),
+        id: 'user-kyc-1',
+        email: 'applicant@example.com',
+        kycStatus: 'pending',
+      };
+      const submission = {
+        id: 'sub-1',
+        userId: 'user-kyc-1',
+        status: 'pending',
+        rejectionReason: null,
+      };
       userRepo.findOne.mockResolvedValue(user);
       kycRepo.findOne.mockResolvedValue(submission);
       userRepo.save.mockImplementation(async (u) => u);
       kycRepo.save.mockImplementation(async (s) => s);
 
-      const res = await service.rejectKyc('user-kyc-1', 'admin-1', 'Document expired');
+      const res = await service.rejectKyc(
+        'user-kyc-1',
+        'admin-1',
+        'Document expired',
+      );
       expect(res.kycStatus).toBe('rejected');
       expect(user.kycStatus).toBe('rejected');
       expect(submission.status).toBe('rejected');

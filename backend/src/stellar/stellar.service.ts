@@ -17,11 +17,7 @@ import {
   TransactionLog,
   TxStatus,
 } from '../database/entities/transaction-log.entity';
-import {
-  CursorPaginatedResult,
-  decodeCursor,
-  encodeCursor,
-} from '../common/pagination';
+import { CursorPaginatedResult } from '../common/pagination';
 import { applyCursorPagination } from '../common/cursor-pagination';
 import { KmsService } from '../kms/kms.service';
 import {
@@ -42,7 +38,6 @@ import { createAsset } from './utils/asset-helper';
 import {
   chunkOperations,
   MAX_OPERATIONS_PER_TX,
-  MAX_OPS_PER_ENVELOPE,
   DEFAULT_ESCROW_BATCH_SIZE,
   assertEnvelopeOpCountGuard,
   planTransactionBatches,
@@ -996,6 +991,7 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     encryptedEscrowSecret?: string,
     assetCode?: string,
     tokenAmount?: number,
+    dealId?: string,
   ): Promise<string> {
     // Verify the payment asset is USDC (not XLM)
     const paymentAsset = this.usdcAsset;
@@ -1030,7 +1026,9 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
 
     // If escrow secret and asset info provided, transfer Trade_Tokens to investor
     if (encryptedEscrowSecret && assetCode && tokenAmount !== undefined) {
-      const escrowSecret = await this.decryptSecret(encryptedEscrowSecret);
+      const escrowSecret = dealId
+        ? await this.decryptDealSecret(encryptedEscrowSecret, 'escrow', dealId)
+        : await this.decryptSecret(encryptedEscrowSecret);
       await this.transferTradeTokens(
         escrowSecret,
         escrowPublicKey,
@@ -1096,11 +1094,50 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     return this.kmsService.encrypt(secret);
   }
 
-  /**
-   * Decrypts a secret key encrypted by encryptSecret().
-   */
+  /** Decrypts a secret key encrypted by encryptSecret(). */
   async decryptSecret(encryptedSecret: string): Promise<string> {
     return this.kmsService.decrypt(encryptedSecret);
+  }
+
+  private signingScope(
+    purpose: 'issuer' | 'escrow',
+    dealId: string,
+    tenantId?: string,
+  ) {
+    return {
+      environment:
+        this.config.get<string>('STELLAR_ENVIRONMENT') ??
+        this.config.get<string>('STELLAR_NETWORK', 'testnet'),
+      purpose,
+      dealId,
+      tenantId,
+    };
+  }
+
+  /** Encrypts an issuer/escrow signing secret in its environment+deal scope. */
+  async encryptDealSecret(
+    secret: string,
+    purpose: 'issuer' | 'escrow',
+    dealId: string,
+    tenantId?: string,
+  ): Promise<string> {
+    return this.kmsService.encryptSigningSecret(
+      secret,
+      this.signingScope(purpose, dealId, tenantId),
+    );
+  }
+
+  /** Decrypts an issuer/escrow signing secret only for its original scope. */
+  async decryptDealSecret(
+    encryptedSecret: string,
+    purpose: 'issuer' | 'escrow',
+    dealId: string,
+    tenantId?: string,
+  ): Promise<string> {
+    return this.kmsService.decryptSigningSecret(
+      encryptedSecret,
+      this.signingScope(purpose, dealId, tenantId),
+    );
   }
 
   /**
@@ -1204,12 +1241,8 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     // Convert to stroops using BigNumber (1 XLM = 10^7 stroops)
     const escrowReleaseService =
       this.escrowReleaseService ?? new EscrowReleaseService();
-    const {
-      totalStroopsBN,
-      platformStroops,
-      investorPoolStroops,
-      totalTokens,
-    } = escrowReleaseService.calculateReleasePlan(totalValue, investorShares);
+    const { platformStroops, investorPoolStroops, totalTokens } =
+      escrowReleaseService.calculateReleasePlan(totalValue, investorShares);
 
     // Pre-check which investors have a USDC trustline for claimable balance logic
     const trustlineResults = await Promise.allSettled(
@@ -2082,8 +2115,7 @@ export class StellarService implements OnModuleInit, OnModuleDestroy {
     }
 
     // Build a single memo summarising the bulk (max 28 bytes)
-    txBuilder.addMemo(Memo.text(`bulk:${investments.length}deals`));
-    txBuilder; // 5 minutes for wallet signing
+    txBuilder.addMemo(Memo.text(`bulk:${investments.length}deals`)); // 5 minutes for wallet signing
 
     const tx = txBuilder.build();
 

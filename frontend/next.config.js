@@ -9,9 +9,9 @@ const nextConfig = {
   output: 'standalone',
   trailingSlash: true,
   images: {
-    // Issue #266 — serve trader-uploaded cover photos as optimized/cached
-    // webp instead of shipping the original high-resolution upload.
-    formats: ['image/webp'],
+    // Issue #266/#1530 — serve trader-uploaded photos as optimized/cached
+    // AVIF (with WebP fallback) instead of shipping the original upload.
+    formats: ['image/avif', 'image/webp'],
     remotePatterns: [
       // S3 bucket that document/photo uploads are stored in (any region).
       { protocol: 'https', hostname: '*.s3.*.amazonaws.com' },

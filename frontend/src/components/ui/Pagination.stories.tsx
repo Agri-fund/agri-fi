@@ -10,11 +10,13 @@ const meta: Meta<typeof Pagination> = {
 export default meta;
 type Story = StoryObj<typeof Pagination>;
 
+function PaginationWithState(args: React.ComponentProps<typeof Pagination>) {
+  const [page, setPage] = useState(args.page ?? 1);
+  return <Pagination {...args} page={page} onChange={setPage} />;
+}
+
 export const Default: Story = {
-  render: (args) => {
-    const [page, setPage] = useState(args.page);
-    return <Pagination {...args} page={page} onChange={setPage} />;
-  },
+  render: (args) => <PaginationWithState {...args} />,
 };
 export const MiddlePage: Story = { args: { page: 5 } };
 export const LastPage: Story = { args: { page: 10 } };

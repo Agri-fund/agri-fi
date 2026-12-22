@@ -184,8 +184,10 @@ export class EscrowService {
       // before opening the DB transaction so a Stellar failure leaves the database
       // unchanged. If the DB writes below fail after Stellar succeeds we log the
       // Stellar TX IDs and alert ops so the distributions can be reconstructed.
-      const escrowSecret = await this.stellarService.decryptSecret(
+      const escrowSecret = await this.stellarService.decryptDealSecret(
         deal.escrowSecretKey,
+        'escrow',
+        tradeDealId,
       );
 
       let stellarTxIds: string[];
@@ -479,8 +481,10 @@ export class EscrowService {
       }
 
       if (investorShares.length > 0) {
-        const issuerSecret = await this.stellarService.decryptSecret(
+        const issuerSecret = await this.stellarService.decryptDealSecret(
           deal.issuerSecretKey,
+          'issuer',
+          tradeDealId,
         );
         await this.stellarService.clawbackTokens(
           deal.tokenSymbol,
@@ -570,13 +574,14 @@ export class EscrowService {
     await this.escrowMigrationRepo.save(migration);
 
     try {
-      const escrowSecret = this.stellarService.decryptSecret(
+      const escrowSecret = this.stellarService.decryptDealSecret(
         deal.escrowSecretKey,
+        'escrow',
+        tradeDealId,
       );
 
-      const txHash = await this.stellarService.migrateEscrowToMultisig(
-        escrowSecret,
-      );
+      const txHash =
+        await this.stellarService.migrateEscrowToMultisig(escrowSecret);
 
       migration.status = EscrowMigrationStatus.COMPLETED;
       migration.stellarTxHash = txHash;

@@ -1,11 +1,23 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Inject,
+  Injectable,
+  Logger,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { AuditService } from '../audit/audit.service';
 import {
   KMSClient,
   GenerateDataKeyCommand,
   DecryptCommand,
 } from '@aws-sdk/client-kms';
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'crypto';
+import {
+  createCipheriv,
+  createDecipheriv,
+  hkdfSync,
+  randomBytes,
+} from 'crypto';
 
 /**
  * Envelope format version tags.
@@ -16,6 +28,15 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } f
  */
 const ENVELOPE_V1 = 'v1';
 const ENVELOPE_V2 = 'v2';
+const ENVELOPE_V3 = 'v3';
+
+/** Scope that isolates issuer/escrow signing keys by environment and tenant/deal. */
+export interface SigningSecretScope {
+  environment: string;
+  purpose: 'issuer' | 'escrow';
+  dealId?: string;
+  tenantId?: string;
+}
 
 /**
  * Post-quantum KEM identifier. The hybrid layer is designed around
@@ -24,7 +45,8 @@ const ENVELOPE_V2 = 'v2';
 export const PQ_KEM_ALGORITHM = 'ML-KEM-768';
 
 /** Classification of a payload's quantum-resistance status. */
-export type QuantumResistanceStatus = 'hybrid-pq' | 'classical-only' | 'invalid';
+export type QuantumResistanceStatus =
+  'hybrid-pq' | 'classical-only' | 'invalid';
 
 export interface EnvelopeMetadata {
   version: string;
@@ -40,7 +62,9 @@ export interface EnvelopeMetadata {
 export interface PqKemProvider {
   readonly algorithm: string;
   generateKeyPair(): Promise<{ publicKey: Buffer; privateKey: Buffer }>;
-  encapsulate(publicKey: Buffer): Promise<{ ciphertext: Buffer; sharedSecret: Buffer }>;
+  encapsulate(
+    publicKey: Buffer,
+  ): Promise<{ ciphertext: Buffer; sharedSecret: Buffer }>;
   decapsulate(privateKey: Buffer, ciphertext: Buffer): Promise<Buffer>;
 }
 
@@ -74,6 +98,7 @@ export class KmsService {
   constructor(
     private readonly config: ConfigService,
     @Optional() @Inject(PQ_KEM_PROVIDER) pqProvider?: PqKemProvider,
+    @Optional() private readonly auditService?: AuditService,
   ) {
     const region = this.config.get<string>('AWS_REGION', 'us-east-1');
     this.keyId = this.config.get<string>('KMS_KEY_ID');
@@ -91,10 +116,14 @@ export class KmsService {
       this.config.get<string>('PQ_REQUIRED', 'false') === 'true';
 
     if (this.requirePqForNewData && !this.pqProvider) {
-      throw new Error('PQ_REQUIRED is set but no PQ KEM provider is configured');
+      throw new Error(
+        'PQ_REQUIRED is set but no PQ KEM provider is configured',
+      );
     }
     if (this.pqProvider && !this.pqPublicKey) {
-      this.logger.warn('PQ provider configured without PQ_KEM_PUBLIC_KEY_B64; hybrid encryption disabled');
+      this.logger.warn(
+        'PQ provider configured without PQ_KEM_PUBLIC_KEY_B64; hybrid encryption disabled',
+      );
     }
   }
 
@@ -109,10 +138,15 @@ export class KmsService {
         return await this.encryptHybrid(plainText);
       } catch (err) {
         if (this.requirePqForNewData || !this.allowClassicalFallback) {
-          this.logger.error('Post-quantum encryption failed and fallback is disallowed', err as Error);
+          this.logger.error(
+            'Post-quantum encryption failed and fallback is disallowed',
+            err as Error,
+          );
           throw err;
         }
-        this.logger.warn(`Post-quantum encryption failed, falling back to classical: ${(err as Error).message}`);
+        this.logger.warn(
+          `Post-quantum encryption failed, falling back to classical: ${(err as Error).message}`,
+        );
       }
     } else if (this.requirePqForNewData) {
       throw new Error('PQ_REQUIRED is set but PQ public key is not configured');
@@ -125,16 +159,295 @@ export class KmsService {
    */
   async decrypt(payload: string): Promise<string> {
     const parsed = this.parsePayload(payload);
+    if (parsed.v === ENVELOPE_V3) {
+      throw new Error(
+        'Scoped signing envelope requires a signing scope to decrypt',
+      );
+    }
     if (parsed.v === ENVELOPE_V2) {
       return this.decryptHybrid(parsed);
     }
     return this.decryptClassical(parsed);
   }
 
+  // ---------------------------------------------------------------------------
+  // Scoped signing secrets (issuer / escrow)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Encrypts an issuer or escrow signing secret under a key identifier and KMS
+   * encryption context scoped to the environment and deal/tenant. Cross-scope
+   * KMS requests are rejected by scope validation and by KMS policy.
+   */
+  async encryptSigningSecret(
+    plainText: string,
+    scope: SigningSecretScope,
+  ): Promise<string> {
+    const normalized = this.normalizeSigningScope(scope);
+    const scopeKey = this.signingScopeKey(normalized);
+    const keyId = this.resolveSigningKeyId(normalized);
+    const encryptionContext = this.buildEncryptionContext(normalized);
+
+    try {
+      const genResult = await this.kmsClient.send(
+        new GenerateDataKeyCommand({
+          KeyId: keyId,
+          KeySpec: 'AES_256',
+          EncryptionContext: encryptionContext,
+        }),
+      );
+      if (!genResult.Plaintext || !genResult.CiphertextBlob) {
+        throw new Error('Failed to generate signing data key from KMS');
+      }
+      const dek = Buffer.from(genResult.Plaintext);
+      const encryptedDek = Buffer.from(genResult.CiphertextBlob);
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', dek, iv);
+      const encrypted = Buffer.concat([
+        cipher.update(plainText, 'utf8'),
+        cipher.final(),
+      ]);
+      const tag = cipher.getAuthTag();
+      zero(dek);
+
+      const envelope = JSON.stringify({
+        v: ENVELOPE_V3,
+        alg: 'AES-256-GCM',
+        iv: iv.toString('hex'),
+        tag: tag.toString('hex'),
+        ciphertext: encrypted.toString('hex'),
+        encryptedKey: encryptedDek.toString('hex'),
+        keyId,
+        scopeKey,
+        scope: normalized,
+        encryptionContext,
+      });
+      await this.auditSigningKeyUse(
+        'encrypt',
+        normalized,
+        scopeKey,
+        keyId,
+        true,
+      );
+      return envelope;
+    } catch (error) {
+      await this.auditSigningKeyUse(
+        'encrypt',
+        normalized,
+        scopeKey,
+        keyId,
+        false,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * Decrypts a scoped signing secret. Rejects requests from a different
+   * environment or for a different deal/tenant before calling KMS.
+   */
+  async decryptSigningSecret(
+    payload: string,
+    scope: SigningSecretScope,
+  ): Promise<string> {
+    const normalized = this.normalizeSigningScope(scope);
+    const requestedScopeKey = this.signingScopeKey(normalized);
+    const parsed = this.parsePayload(payload);
+    if (parsed.v !== ENVELOPE_V3) {
+      throw new Error('Payload is not a scoped signing envelope');
+    }
+    const envelopeScope = parsed.scope;
+    if (
+      parsed.scopeKey !== requestedScopeKey ||
+      !envelopeScope ||
+      envelopeScope.environment !== normalized.environment ||
+      envelopeScope.purpose !== normalized.purpose ||
+      (envelopeScope.dealId ?? null) !== (normalized.dealId ?? null) ||
+      (envelopeScope.tenantId ?? null) !== (normalized.tenantId ?? null)
+    ) {
+      await this.auditSigningKeyUse(
+        'decrypt_denied',
+        normalized,
+        requestedScopeKey,
+        parsed.keyId ?? 'unknown',
+        false,
+      );
+      throw new ForbiddenException('Signing key scope mismatch');
+    }
+
+    const keyId = parsed.keyId ?? this.resolveSigningKeyId(normalized);
+    try {
+      const result = await this.kmsClient.send(
+        new DecryptCommand({
+          CiphertextBlob: Buffer.from(parsed.encryptedKey!, 'hex'),
+          EncryptionContext:
+            parsed.encryptionContext ?? this.buildEncryptionContext(normalized),
+        }),
+      );
+      if (!result.Plaintext) {
+        throw new Error('Failed to decrypt signing data key via KMS');
+      }
+      const dek = Buffer.from(result.Plaintext);
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        dek,
+        Buffer.from(parsed.iv!, 'hex'),
+      );
+      decipher.setAuthTag(Buffer.from(parsed.tag!, 'hex'));
+      const plain = Buffer.concat([
+        decipher.update(Buffer.from(parsed.ciphertext!, 'hex')),
+        decipher.final(),
+      ]).toString('utf8');
+      zero(dek);
+      await this.auditSigningKeyUse(
+        'decrypt',
+        normalized,
+        requestedScopeKey,
+        keyId,
+        true,
+      );
+      return plain;
+    } catch (error) {
+      await this.auditSigningKeyUse(
+        'decrypt',
+        normalized,
+        requestedScopeKey,
+        keyId,
+        false,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * Re-encrypts a signing secret under the current scoped key identifier while
+   * leaving the previous envelope decryptable for in-flight transactions.
+   */
+  async rotateSigningSecret(
+    payload: string,
+    scope: SigningSecretScope,
+  ): Promise<string> {
+    const normalized = this.normalizeSigningScope(scope);
+    const plain = await this.decryptSigningSecret(payload, normalized);
+    const previous = this.parsePayload(payload);
+    const rotated = await this.encryptSigningSecret(plain, normalized);
+    const current = this.parsePayload(rotated);
+    await this.auditSigningKeyUse(
+      'rotate',
+      normalized,
+      this.signingScopeKey(normalized),
+      current.keyId ?? 'unknown',
+      true,
+      previous.keyId,
+    );
+    return rotated;
+  }
+
+  private normalizeSigningScope(scope: SigningSecretScope): SigningSecretScope {
+    const environment = (scope.environment ?? '').trim().toLowerCase();
+    const activeEnvironment = (
+      this.config.get<string>('STELLAR_ENVIRONMENT') ??
+      this.config.get<string>('STELLAR_NETWORK', 'testnet')
+    )
+      .trim()
+      .toLowerCase();
+    if (!environment || environment !== activeEnvironment) {
+      throw new ForbiddenException(
+        `Signing key environment mismatch: requested=${environment || 'unset'}, active=${activeEnvironment}`,
+      );
+    }
+    if (scope.purpose !== 'issuer' && scope.purpose !== 'escrow') {
+      throw new Error('Signing key purpose must be issuer or escrow');
+    }
+    const dealId = scope.dealId?.trim() || undefined;
+    const tenantId = scope.tenantId?.trim() || undefined;
+    if (!dealId && !tenantId) {
+      throw new Error('Signing key scope requires a dealId or tenantId');
+    }
+    return { environment, purpose: scope.purpose, dealId, tenantId };
+  }
+
+  private signingScopeKey(scope: SigningSecretScope): string {
+    const owner = scope.tenantId
+      ? `tenant/${scope.tenantId}`
+      : `deal/${scope.dealId}`;
+    return `signing/${scope.environment}/${owner}/${scope.purpose}`;
+  }
+
+  private resolveSigningKeyId(scope: SigningSecretScope): string {
+    const scopeKey = this.signingScopeKey(scope);
+    const mapRaw = this.config.get<string>('KMS_SIGNING_KEY_MAP', '');
+    if (mapRaw) {
+      try {
+        const map = JSON.parse(mapRaw) as Record<string, string>;
+        if (map[scopeKey]) return map[scopeKey];
+      } catch {
+        this.logger.warn(
+          'KMS_SIGNING_KEY_MAP is not valid JSON; using alias convention',
+        );
+      }
+    }
+    const prefix =
+      this.config.get<string>('KMS_SIGNING_KEY_ALIAS_PREFIX') ??
+      'alias/agri-fi';
+    const owner = scope.tenantId
+      ? `tenant-${scope.tenantId}`
+      : `deal-${scope.dealId}`;
+    return `${prefix}/${scope.environment}/${owner}/${scope.purpose}`;
+  }
+
+  private buildEncryptionContext(
+    scope: SigningSecretScope,
+  ): Record<string, string> {
+    return {
+      application: 'agri-fi',
+      environment: scope.environment,
+      purpose: scope.purpose,
+      scopeKey: this.signingScopeKey(scope),
+      ...(scope.dealId ? { dealId: scope.dealId } : {}),
+      ...(scope.tenantId ? { tenantId: scope.tenantId } : {}),
+    };
+  }
+
+  private async auditSigningKeyUse(
+    action: string,
+    scope: SigningSecretScope,
+    scopeKey: string,
+    keyId: string,
+    success: boolean,
+    previousKeyId?: string,
+  ): Promise<void> {
+    if (!this.auditService) return;
+    try {
+      await this.auditService.logEvent({
+        action: `kms.signing_secret.${action}`,
+        actorId: scope.tenantId ?? scope.dealId ?? 'application',
+        actorRole: 'service',
+        resourceType: 'signing_secret',
+        resourceId: scopeKey,
+        metadata: {
+          environment: scope.environment,
+          purpose: scope.purpose,
+          dealId: scope.dealId,
+          tenantId: scope.tenantId,
+          keyId,
+          ...(previousKeyId ? { previousKeyId } : {}),
+          success,
+        },
+      } as any);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to audit signing key ${action}: ${(error as Error).message}`,
+      );
+    }
+  }
+
   /**
    * Inspect a payload's quantum-resistance status without decrypting it.
    */
-  inspectPayload(payload: string): EnvelopeMetadata & { status: QuantumResistanceStatus } {
+  inspectPayload(
+    payload: string,
+  ): EnvelopeMetadata & { status: QuantumResistanceStatus } {
     try {
       const parsed = this.parsePayload(payload);
       if (parsed.v === ENVELOPE_V2) {
@@ -145,7 +458,11 @@ export class KmsService {
           status: 'hybrid-pq',
         };
       }
-      return { version: ENVELOPE_V1, quantumResistant: false, status: 'classical-only' };
+      return {
+        version: ENVELOPE_V1,
+        quantumResistant: false,
+        status: 'classical-only',
+      };
     } catch {
       return { version: 'unknown', quantumResistant: false, status: 'invalid' };
     }
@@ -193,7 +510,9 @@ export class KmsService {
     if (version === ENVELOPE_V2) return payload;
     const plain = await this.decrypt(payload);
     if (!this.pqProvider || !this.pqPublicKey) {
-      throw new Error('Cannot migrate: post-quantum provider is not configured');
+      throw new Error(
+        'Cannot migrate: post-quantum provider is not configured',
+      );
     }
     return this.encryptHybrid(plain);
   }
@@ -203,12 +522,18 @@ export class KmsService {
    * storage in the secret manager. Rotation procedure: generate, store as the
    * new key pair, migrate payloads, then retire the old private key.
    */
-  async rotatePqKeyPair(): Promise<{ publicKeyB64: string; privateKeyB64: string; algorithm: string }> {
+  async rotatePqKeyPair(): Promise<{
+    publicKeyB64: string;
+    privateKeyB64: string;
+    algorithm: string;
+  }> {
     if (!this.pqProvider) {
       throw new Error('No PQ KEM provider configured');
     }
     const { publicKey, privateKey } = await this.pqProvider.generateKeyPair();
-    this.logger.log(`Generated new ${this.pqProvider.algorithm} keypair for rotation`);
+    this.logger.log(
+      `Generated new ${this.pqProvider.algorithm} keypair for rotation`,
+    );
     return {
       publicKeyB64: publicKey.toString('base64'),
       privateKeyB64: privateKey.toString('base64'),
@@ -217,9 +542,17 @@ export class KmsService {
   }
 
   /** Compliance check: confirms the configured KEM is an approved NIST algorithm. */
-  isCompliant(): { compliant: boolean; algorithm: string | null; reason?: string } {
+  isCompliant(): {
+    compliant: boolean;
+    algorithm: string | null;
+    reason?: string;
+  } {
     if (!this.pqProvider) {
-      return { compliant: false, algorithm: null, reason: 'No PQ KEM provider configured' };
+      return {
+        compliant: false,
+        algorithm: null,
+        reason: 'No PQ KEM provider configured',
+      };
     }
     const approved = [PQ_KEM_ALGORITHM, 'ML-KEM-512', 'ML-KEM-1024'];
     if (!approved.includes(this.pqProvider.algorithm)) {
@@ -250,7 +583,10 @@ export class KmsService {
 
     const iv = randomBytes(16);
     const cipher = createCipheriv('aes-256-cbc', dek, iv);
-    const encrypted = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()]);
+    const encrypted = Buffer.concat([
+      cipher.update(plainText, 'utf8'),
+      cipher.final(),
+    ]);
 
     return JSON.stringify({
       v: ENVELOPE_V1,
@@ -262,7 +598,11 @@ export class KmsService {
 
   private async decryptClassical(parsed: ParsedPayload): Promise<string> {
     const dek = await this.unwrapDek(parsed.encryptedKey!);
-    const decipher = createDecipheriv('aes-256-cbc', dek, Buffer.from(parsed.iv!, 'hex'));
+    const decipher = createDecipheriv(
+      'aes-256-cbc',
+      dek,
+      Buffer.from(parsed.iv!, 'hex'),
+    );
     return Buffer.concat([
       decipher.update(Buffer.from(parsed.ciphertext!, 'hex')),
       decipher.final(),
@@ -293,13 +633,17 @@ export class KmsService {
     const classicalDek = Buffer.from(genResult.Plaintext);
     const encryptedDek = Buffer.from(genResult.CiphertextBlob);
 
-    const { ciphertext: kemCt, sharedSecret } = await this.pqProvider.encapsulate(this.pqPublicKey);
+    const { ciphertext: kemCt, sharedSecret } =
+      await this.pqProvider.encapsulate(this.pqPublicKey);
     const salt = randomBytes(32);
     const contentKey = this.deriveContentKey(classicalDek, sharedSecret, salt);
 
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', contentKey, iv);
-    const encrypted = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()]);
+    const encrypted = Buffer.concat([
+      cipher.update(plainText, 'utf8'),
+      cipher.final(),
+    ]);
     const tag = cipher.getAuthTag();
 
     zero(classicalDek);
@@ -326,19 +670,31 @@ export class KmsService {
       throw new Error('Hybrid payload missing KEM block');
     }
     if (!this.pqProvider || !this.pqPrivateKey) {
-      throw new Error('Hybrid payload requires PQ private key, which is not configured');
+      throw new Error(
+        'Hybrid payload requires PQ private key, which is not configured',
+      );
     }
     if (parsed.kem.alg !== this.pqProvider.algorithm) {
-      throw new Error(`KEM algorithm mismatch: payload=${parsed.kem.alg}, configured=${this.pqProvider.algorithm}`);
+      throw new Error(
+        `KEM algorithm mismatch: payload=${parsed.kem.alg}, configured=${this.pqProvider.algorithm}`,
+      );
     }
     const classicalDek = await this.unwrapDek(parsed.encryptedKey!);
     const sharedSecret = await this.pqProvider.decapsulate(
       this.pqPrivateKey,
       Buffer.from(parsed.kem.ciphertext, 'hex'),
     );
-    const contentKey = this.deriveContentKey(classicalDek, sharedSecret, Buffer.from(parsed.salt!, 'hex'));
+    const contentKey = this.deriveContentKey(
+      classicalDek,
+      sharedSecret,
+      Buffer.from(parsed.salt!, 'hex'),
+    );
 
-    const decipher = createDecipheriv('aes-256-gcm', contentKey, Buffer.from(parsed.iv!, 'hex'));
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      contentKey,
+      Buffer.from(parsed.iv!, 'hex'),
+    );
     decipher.setAuthTag(Buffer.from(parsed.tag!, 'hex'));
     const plain = Buffer.concat([
       decipher.update(Buffer.from(parsed.ciphertext!, 'hex')),
@@ -351,7 +707,11 @@ export class KmsService {
     return plain;
   }
 
-  private deriveContentKey(classicalDek: Buffer, pqSecret: Buffer, salt: Buffer): Buffer {
+  private deriveContentKey(
+    classicalDek: Buffer,
+    pqSecret: Buffer,
+    salt: Buffer,
+  ): Buffer {
     const ikm = Buffer.concat([classicalDek, pqSecret]);
     const info = Buffer.from('kms-hybrid-envelope-v2');
     const derived = hkdfSync('sha256', ikm, salt, info, 32);
@@ -365,7 +725,9 @@ export class KmsService {
 
   private async unwrapDek(encryptedKeyHex: string): Promise<Buffer> {
     const result = await this.kmsClient.send(
-      new DecryptCommand({ CiphertextBlob: Buffer.from(encryptedKeyHex, 'hex') }),
+      new DecryptCommand({
+        CiphertextBlob: Buffer.from(encryptedKeyHex, 'hex'),
+      }),
     );
     if (!result.Plaintext) {
       throw new Error('Failed to decrypt data key via KMS');
@@ -383,7 +745,11 @@ export class KmsService {
     }
     // Legacy payloads have no version tag and are treated as v1.
     if (!parsed.v) parsed.v = ENVELOPE_V1;
-    if (parsed.v !== ENVELOPE_V1 && parsed.v !== ENVELOPE_V2) {
+    if (
+      parsed.v !== ENVELOPE_V1 &&
+      parsed.v !== ENVELOPE_V2 &&
+      parsed.v !== ENVELOPE_V3
+    ) {
       throw new Error(`Unsupported envelope version: ${parsed.v}`);
     }
     return parsed;
@@ -404,6 +770,10 @@ interface ParsedPayload {
   encryptedKey?: string;
   alg?: string;
   kem?: { alg: string; ciphertext: string };
+  keyId?: string;
+  scopeKey?: string;
+  scope?: SigningSecretScope;
+  encryptionContext?: Record<string, string>;
 }
 
 function zero(buf: Buffer): void {

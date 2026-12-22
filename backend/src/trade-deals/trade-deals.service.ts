@@ -15,7 +15,10 @@ import { ShipmentMilestone } from '../shipments/entities/shipment-milestone.enti
 import { CreateTradeDealDto } from './dto/create-trade-deal.dto';
 import { UpdateTradeDealDto } from './dto/update-trade-deal.dto';
 import { User } from '../auth/entities/user.entity';
-import { creditTierForScore, CreditScoreTier } from '../users/credit-score.model';
+import {
+  creditTierForScore,
+  CreditScoreTier,
+} from '../users/credit-score.model';
 import {
   Investment,
   InvestmentStatus,
@@ -539,7 +542,10 @@ export class TradeDealsService {
       );
     }
 
-    if (typeof query.minEsgScore === 'number' && Number.isFinite(query.minEsgScore)) {
+    if (
+      typeof query.minEsgScore === 'number' &&
+      Number.isFinite(query.minEsgScore)
+    ) {
       qb.andWhere('COALESCE(deal.esg_score, 0) >= :minEsgScore', {
         minEsgScore: query.minEsgScore,
       });
@@ -748,7 +754,8 @@ export class TradeDealsService {
       // #1160 — the credit standing of the farmer behind the deal.
       farmer_credit_score: deal.farmer?.creditScore ?? null,
       farmer_credit_tier:
-        deal.farmer?.creditScore === null || deal.farmer?.creditScore === undefined
+        deal.farmer?.creditScore === null ||
+        deal.farmer?.creditScore === undefined
           ? null
           : creditTierForScore(deal.farmer.creditScore),
       // #835 — lot sizing exposed to the investment form
@@ -818,8 +825,11 @@ export class TradeDealsService {
         await this.stellarService.createEscrowAccount(dealId);
 
       // Encrypt the escrow secret
-      const encryptedEscrowSecret =
-        await this.stellarService.encryptSecret(escrowSecretKey);
+      const encryptedEscrowSecret = await this.stellarService.encryptDealSecret(
+        escrowSecretKey,
+        'escrow',
+        dealId,
+      );
 
       // Update deal with escrow data and enqueue token issuance atomically:
       // if enqueueing fails, the escrow-key write must roll back too, since
@@ -902,7 +912,7 @@ export class TradeDealsService {
       signatureVerified: dto.signatureVerified ?? false,
     });
 
-     return this.documentRepo.save(doc);
+    return this.documentRepo.save(doc);
   }
 
   /**
@@ -963,11 +973,15 @@ export class TradeDealsService {
       ) || [];
 
     this.assertRefundWallets(confirmedInvestments);
-    if (confirmedInvestments.length > 0 && deal.status === 'open' &&
-        (!deal.issuerPublicKey || !deal.issuerSecretKey || !deal.stellarAssetTxId)) {
+    if (
+      confirmedInvestments.length > 0 &&
+      deal.status === 'open' &&
+      (!deal.issuerPublicKey || !deal.issuerSecretKey || !deal.stellarAssetTxId)
+    ) {
       throw new UnprocessableEntityException({
         code: 'CLAWBACK_NOT_CONFIGURED',
-        message: 'The deal cannot be canceled until its refund asset is configured.',
+        message:
+          'The deal cannot be canceled until its refund asset is configured.',
       });
     }
 
@@ -979,9 +993,9 @@ export class TradeDealsService {
     ) {
       const investorShares: { walletAddress: string; tokenAmount: number }[] =
         confirmedInvestments.map((inv) => ({
-            walletAddress: inv.investor!.walletAddress as string,
-            tokenAmount: Number(inv.tokenAmount),
-          }));
+          walletAddress: inv.investor!.walletAddress as string,
+          tokenAmount: Number(inv.tokenAmount),
+        }));
 
       const tokensSold = investorShares.reduce(
         (acc, curr) => acc + curr.tokenAmount,
@@ -997,8 +1011,10 @@ export class TradeDealsService {
       }
 
       if (investorShares.length > 0) {
-        const issuerSecret = await this.stellarService.decryptSecret(
+        const issuerSecret = await this.stellarService.decryptDealSecret(
           deal.issuerSecretKey,
+          'issuer',
+          dealId,
         );
 
         this.logger.info(
@@ -1063,7 +1079,8 @@ export class TradeDealsService {
     if (Number(deal.totalInvested) >= Number(deal.totalValue)) {
       throw new UnprocessableEntityException({
         code: 'DEAL_FUNDED',
-        message: 'Cannot expire a deal that has already reached its funding target.',
+        message:
+          'Cannot expire a deal that has already reached its funding target.',
       });
     }
 
@@ -1073,8 +1090,10 @@ export class TradeDealsService {
       ) || [];
 
     this.assertRefundWallets(confirmedInvestments);
-    if (confirmedInvestments.length > 0 &&
-        (!deal.issuerPublicKey || !deal.issuerSecretKey || !deal.stellarAssetTxId)) {
+    if (
+      confirmedInvestments.length > 0 &&
+      (!deal.issuerPublicKey || !deal.issuerSecretKey || !deal.stellarAssetTxId)
+    ) {
       throw new UnprocessableEntityException({
         code: 'CLAWBACK_NOT_CONFIGURED',
         message: 'The deal cannot expire until its refund asset is configured.',
@@ -1084,9 +1103,9 @@ export class TradeDealsService {
     if (deal.issuerPublicKey && deal.issuerSecretKey && deal.stellarAssetTxId) {
       const investorShares: { walletAddress: string; tokenAmount: number }[] =
         confirmedInvestments.map((inv) => ({
-            walletAddress: inv.investor!.walletAddress as string,
-            tokenAmount: Number(inv.tokenAmount),
-          }));
+          walletAddress: inv.investor!.walletAddress as string,
+          tokenAmount: Number(inv.tokenAmount),
+        }));
 
       const tokensSold = investorShares.reduce(
         (acc, curr) => acc + curr.tokenAmount,
@@ -1102,8 +1121,10 @@ export class TradeDealsService {
       }
 
       if (investorShares.length > 0) {
-        const issuerSecret = await this.stellarService.decryptSecret(
+        const issuerSecret = await this.stellarService.decryptDealSecret(
           deal.issuerSecretKey,
+          'issuer',
+          dealId,
         );
 
         this.logger.info(
@@ -1202,7 +1223,10 @@ export class TradeDealsService {
         );
       }
     } else {
-      await this.refundConfirmedInvestmentsWithClawback(deal, confirmedInvestments);
+      await this.refundConfirmedInvestmentsWithClawback(
+        deal,
+        confirmedInvestments,
+      );
     }
 
     if (confirmedInvestments.length > 0) {
@@ -1221,7 +1245,11 @@ export class TradeDealsService {
     confirmedInvestments: Investment[],
   ): Promise<void> {
     if (confirmedInvestments.length === 0) return;
-    if (!deal.issuerPublicKey || !deal.issuerSecretKey || !deal.stellarAssetTxId) {
+    if (
+      !deal.issuerPublicKey ||
+      !deal.issuerSecretKey ||
+      !deal.stellarAssetTxId
+    ) {
       throw new UnprocessableEntityException({
         code: 'CLAWBACK_NOT_CONFIGURED',
         message: 'The deal cannot close until its refund asset is configured.',
@@ -1233,7 +1261,11 @@ export class TradeDealsService {
       tokenAmount: Number(investment.tokenAmount),
     }));
     try {
-      const issuerSecret = await this.stellarService.decryptSecret(deal.issuerSecretKey);
+      const issuerSecret = await this.stellarService.decryptDealSecret(
+        deal.issuerSecretKey,
+        'issuer',
+        deal.id,
+      );
       // One Stellar transaction covers every holder: a failed submission cannot
       // leave the deal marked expired with only some holders clawed back.
       await this.stellarService.clawbackTokens(
@@ -1244,7 +1276,11 @@ export class TradeDealsService {
       );
     } catch (error) {
       this.logger.error(
-        { dealId: deal.id, investmentIds: confirmedInvestments.map((item) => item.id), error },
+        {
+          dealId: deal.id,
+          investmentIds: confirmedInvestments.map((item) => item.id),
+          error,
+        },
         'Clawback failed; deal status remains open for operator retry',
       );
       this.queueService.emit('admin.alert', {

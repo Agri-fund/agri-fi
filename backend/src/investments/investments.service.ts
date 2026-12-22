@@ -13,7 +13,6 @@ import { DataSource, Repository } from 'typeorm';
 import { Investment, InvestmentStatus } from './entities/investment.entity';
 import { RefundAllocation } from './entities/refund-allocation.entity';
 import { RefundAuditEntry } from './entities/refund-audit-entry.entity';
-=======
 import { CreateInvestmentDto } from './dto/create-investment.dto';
 import {
   TradeDeal,
@@ -59,7 +58,6 @@ export interface RefundAllocationResult {
   idempotencyKey: string;
   alreadyApplied: boolean;
 }
-=======
 
 const STELLAR_TX_HASH_PATTERN = /^[a-f0-9]{64}$/i;
 const TRAVEL_RULE_THRESHOLD_USD = 1000;
@@ -412,7 +410,7 @@ export class InvestmentsService {
     // Update total invested on the trade deal using confirmed investments sum
     const tradeDeal = investment.tradeDeal;
     let becameFunded = false;
-    let previousFundingPercent = this.fundingPercent(
+    const previousFundingPercent = this.fundingPercent(
       Number(tradeDeal.totalInvested ?? 0),
       Number(tradeDeal.totalValue),
     );
@@ -820,7 +818,6 @@ export class InvestmentsService {
       };
     });
   }
-=======
 
   async reconcileStateFromEvents(investmentId: string): Promise<Investment> {
     if (!this.eventStore)
@@ -896,6 +893,7 @@ export class InvestmentsService {
       deal.escrowSecretKey ?? undefined,
       deal.tokenSymbol,
       investment.tokenAmount,
+      deal.id,
     );
 
     await this.confirmInvestment(
