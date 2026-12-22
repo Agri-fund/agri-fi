@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Agri-Fi API",
-    "description": "REST API for the Agri-Fi agricultural trade finance platform. Farmers list produce, traders create deals, investors fund them via Stellar escrow. Response contract: undefined optional object properties and missing optional relations are omitted, explicit null values are retained, and present collection properties are arrays (including empty arrays). JSON request bodies are limited to 1 MiB, webhook bodies to 256 KiB, and multipart files to 10 MiB by default; oversized payloads return HTTP 413 with statusCode, error=PAYLOAD_TOO_LARGE, message, path, and timestamp. Limits are configurable with HTTP_JSON_BODY_LIMIT_BYTES, HTTP_WEBHOOK_BODY_LIMIT_BYTES, and HTTP_MULTIPART_FILE_LIMIT_BYTES. See [Webhooks & API Keys Getting Started](docs/webhooks/getting-started.md) for partner integrations.",
+    "description": "REST API for the Agri-Fi agricultural trade finance platform. Farmers list produce, traders create deals, investors fund them via Stellar escrow. Response contract: undefined optional object properties and missing optional relations are omitted, explicit null values are retained, and present collection properties are arrays (including empty arrays). JSON request bodies are limited to 1 MiB, webhook bodies to 256 KiB, and multipart files to 10 MiB by default; oversized payloads return HTTP 413 with statusCode, error=PAYLOAD_TOO_LARGE, message, path, and timestamp. Limits are configurable with HTTP_JSON_BODY_LIMIT_BYTES, HTTP_WEBHOOK_BODY_LIMIT_BYTES, and HTTP_MULTIPART_FILE_LIMIT_BYTES. Rate limiting: requests are throttled per authenticated user role using a token bucket algorithm with burst capacity, backed by Redis (1-minute TTL) so limits are shared across horizontally scaled instances. Default tiers are farmer 100 req/min, trader 200 req/min, investor 500 req/min, and admin 1000 req/min; unauthenticated requests use a stricter anonymous tier. Endpoint-specific overrides may be configured (for example /auth/login is more restrictive). Every API response includes the headers X-RateLimit-Limit (requests allowed in the current window), X-RateLimit-Remaining (requests left in the current window), and X-RateLimit-Reset (Unix epoch seconds when the window resets). Requests exceeding the limit return HTTP 429 with a Retry-After header, and violations are recorded in the audit trail with user_id, endpoint, and timestamp. See [Webhooks & API Keys Getting Started](docs/webhooks/getting-started.md) for partner integrations.",
     "version": "1.0.0"
   },
   "servers": [
@@ -23,8 +23,55 @@
         "bearerFormat": "JWT",
         "description": "JWT Bearer token authentication"
       }
+    },
+    "headers": {
+      "X-RateLimit-Limit": {
+        "description": "Number of requests allowed in the current rate limit window for the caller's role (or the endpoint override, if one applies).",
+        "schema": {
+          "type": "integer",
+          "example": 200
+        }
+      },
+      "X-RateLimit-Remaining": {
+        "description": "Number of requests remaining in the current rate limit window.",
+        "schema": {
+          "type": "integer",
+          "example": 199
+        }
+      },
+      "X-RateLimit-Reset": {
+        "description": "Unix epoch seconds at which the current rate limit window resets.",
+        "schema": {
+          "type": "integer",
+          "example": 1718448060
+        }
+      }
+    },
+    "responses": {
+      "TooManyRequests": {
+        "description": "Rate limit exceeded. The response includes X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, and Retry-After headers, and the violation is logged to the audit trail with user_id, endpoint, and timestamp.",
+        "headers": {
+          "X-RateLimit-Limit": {
+            "$ref": "#/components/headers/X-RateLimit-Limit"
+          },
+          "X-RateLimit-Remaining": {
+            "$ref": "#/components/headers/X-RateLimit-Remaining"
+          },
+          "X-RateLimit-Reset": {
+            "$ref": "#/components/headers/X-RateLimit-Reset"
+          },
+          "Retry-After": {
+            "description": "Seconds the client should wait before retrying.",
+            "schema": {
+              "type": "integer",
+              "example": 30
+            }
+          }
+        }
+      }
     }
   },
+=======
   "security": [
     {
       "jwt": []
@@ -145,6 +192,7 @@
       "post": {
         "operationId": "AuthController_login",
         "summary": "Authenticate and receive a JWT",
+        "description": "Rate limited more restrictively than the default role tiers (per-endpoint override). Every response includes X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers.",
         "tags": [
           "auth"
         ],
@@ -171,10 +219,24 @@
         },
         "responses": {
           "200": {
-            "description": "Returns access_token JWT"
+            "description": "Returns access_token JWT",
+            "headers": {
+              "X-RateLimit-Limit": {
+                "$ref": "#/components/headers/X-RateLimit-Limit"
+              },
+              "X-RateLimit-Remaining": {
+                "$ref": "#/components/headers/X-RateLimit-Remaining"
+              },
+              "X-RateLimit-Reset": {
+                "$ref": "#/components/headers/X-RateLimit-Reset"
+              }
+            }
           },
           "401": {
             "description": "Invalid credentials"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -217,7 +279,21 @@
         ],
         "responses": {
           "200": {
-            "description": "Paginated list of open deals"
+            "description": "Paginated list of open deals",
+            "headers": {
+              "X-RateLimit-Limit": {
+                "$ref": "#/components/headers/X-RateLimit-Limit"
+              },
+              "X-RateLimit-Remaining": {
+                "$ref": "#/components/headers/X-RateLimit-Remaining"
+              },
+              "X-RateLimit-Reset": {
+                "$ref": "#/components/headers/X-RateLimit-Reset"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       },
@@ -285,6 +361,9 @@
           },
           "403": {
             "description": "Role or KYC requirement not met"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -330,6 +409,9 @@
           },
           "403": {
             "description": "Only investors can access this endpoint"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -355,6 +437,9 @@
           },
           "404": {
             "description": "User not found"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -399,7 +484,7 @@
             "description": "Unauthorized"
           },
           "429": {
-            "description": "Too Many Requests"
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -458,6 +543,9 @@
           },
           "404": {
             "description": "Trade deal not found"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -493,6 +581,9 @@
           },
           "404": {
             "description": "User or submission not found"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -520,7 +611,8 @@
           }
         },
         "responses": {
-          "201": { "description": "Sell order created successfully" }
+          "201": { "description": "Sell order created successfully" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -546,7 +638,8 @@
           }
         },
         "responses": {
-          "201": { "description": "Buy order created successfully" }
+          "201": { "description": "Buy order created successfully" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -558,7 +651,8 @@
           { "name": "dealId", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "responses": {
-          "200": { "description": "Live bids and asks" }
+          "200": { "description": "Live bids and asks" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -569,7 +663,8 @@
         "tags": ["admin/self-healing"],
         "security": [{ "jwt": [] }],
         "responses": {
-          "200": { "description": "Automation status" }
+          "200": { "description": "Automation status" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -586,7 +681,8 @@
           { "name": "limit", "in": "query", "required": false, "schema": { "type": "number" } }
         ],
         "responses": {
-          "200": { "description": "Detected issues" }
+          "200": { "description": "Detected issues" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -601,7 +697,8 @@
         ],
         "responses": {
           "200": { "description": "Issue detail" },
-          "404": { "description": "Issue not found" }
+          "404": { "description": "Issue not found" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -616,7 +713,8 @@
         ],
         "responses": {
           "200": { "description": "Remediation result" },
-          "404": { "description": "Issue not found" }
+          "404": { "description": "Issue not found" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -627,7 +725,8 @@
         "tags": ["admin/self-healing"],
         "security": [{ "jwt": [] }],
         "responses": {
-          "200": { "description": "Cycle summary" }
+          "200": { "description": "Cycle summary" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -648,7 +747,8 @@
           { "name": "limit", "in": "query", "required": false, "schema": { "type": "number" } }
         ],
         "responses": {
-          "200": { "description": "Remediation history" }
+          "200": { "description": "Remediation history" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -662,7 +762,8 @@
           { "name": "hours", "in": "query", "required": false, "schema": { "type": "number" } }
         ],
         "responses": {
-          "200": { "description": "Remediation analytics" }
+          "200": { "description": "Remediation analytics" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -673,7 +774,8 @@
         "tags": ["admin/self-healing"],
         "security": [{ "jwt": [] }],
         "responses": {
-          "200": { "description": "Remediation policies" }
+          "200": { "description": "Remediation policies" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -688,7 +790,8 @@
         ],
         "responses": {
           "200": { "description": "Updated policy" },
-          "404": { "description": "Policy not found" }
+          "404": { "description": "Policy not found" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -699,7 +802,8 @@
         "tags": ["admin/self-healing"],
         "security": [{ "jwt": [] }],
         "responses": {
-          "200": { "description": "Remediation scripts" }
+          "200": { "description": "Remediation scripts" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       },
       "post": {
@@ -708,7 +812,8 @@
         "tags": ["admin/self-healing"],
         "security": [{ "jwt": [] }],
         "responses": {
-          "201": { "description": "Registered script" }
+          "201": { "description": "Registered script" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -723,7 +828,8 @@
         ],
         "responses": {
           "200": { "description": "Updated script" },
-          "404": { "description": "Script not found" }
+          "404": { "description": "Script not found" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -737,7 +843,8 @@
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "responses": {
-          "200": { "description": "Remediation action" }
+          "200": { "description": "Remediation action" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -752,7 +859,8 @@
         ],
         "responses": {
           "200": { "description": "Approved action" },
-          "404": { "description": "Action not found" }
+          "404": { "description": "Action not found" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -767,7 +875,8 @@
         ],
         "responses": {
           "200": { "description": "Rejected action" },
-          "404": { "description": "Action not found" }
+          "404": { "description": "Action not found" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     }

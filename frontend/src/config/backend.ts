@@ -233,3 +233,166 @@ export async function fetchBackend(
     };
   }
 }
+
+// =============================================================================
+// Issue #1352 — Cooling-off period cancellation helpers
+// =============================================================================
+
+export type CancelInvestmentErrorCode =
+  | 'COOLING_OFF_EXPIRED'
+  | 'INVESTMENT_NOT_FOUND'
+  | 'INVESTMENT_ALREADY_CANCELLED'
+  | 'UNAUTHORIZED'
+  | 'UNKNOWN';
+
+export class CancelInvestmentError extends Error {
+  readonly code: CancelInvestmentErrorCode;
+  readonly status: number;
+
+  constructor(code: CancelInvestmentErrorCode, message: string, status: number) {
+    super(message);
+    this.name = 'CancelInvestmentError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface CancelInvestmentResult {
+  id: string;
+  status: string;
+  cancelledAt?: string;
+  refundAmount?: string;
+}
+
+const CANCEL_ERROR_MESSAGES: Record<CancelInvestmentErrorCode, string> = {
+  COOLING_OFF_EXPIRED:
+    'The cooling-off period for this investment has expired, so it can no longer be cancelled.',
+  INVESTMENT_NOT_FOUND: 'This investment could not be found.',
+  INVESTMENT_ALREADY_CANCELLED: 'This investment has already been cancelled.',
+  UNAUTHORIZED: 'You are not authorized to cancel this investment.',
+  UNKNOWN: 'Unable to cancel the investment. Please try again.',
+};
+
+function resolveCancelErrorCode(
+  status: number,
+  body: unknown
+): CancelInvestmentErrorCode {
+  const rawCode =
+    body && typeof body === 'object'
+      ? (body as { code?: unknown; error?: unknown }).code ??
+        (body as { error?: unknown }).error
+      : undefined;
+
+  if (typeof rawCode === 'string') {
+    const normalized = rawCode.toUpperCase();
+    if (normalized === 'COOLING_OFF_EXPIRED') return 'COOLING_OFF_EXPIRED';
+    if (normalized === 'INVESTMENT_NOT_FOUND') return 'INVESTMENT_NOT_FOUND';
+    if (normalized === 'INVESTMENT_ALREADY_CANCELLED') {
+      return 'INVESTMENT_ALREADY_CANCELLED';
+    }
+    if (normalized === 'UNAUTHORIZED' || normalized === 'FORBIDDEN') {
+      return 'UNAUTHORIZED';
+    }
+  }
+
+  if (status === 404) return 'INVESTMENT_NOT_FOUND';
+  if (status === 401 || status === 403) return 'UNAUTHORIZED';
+  if (status === 409) return 'INVESTMENT_ALREADY_CANCELLED';
+  if (status === 410) return 'COOLING_OFF_EXPIRED';
+
+  return 'UNKNOWN';
+}
+
+/**
+ * Cancel an investment while it is still inside the cooling-off window.
+ * Calls PATCH /v1/investments/:id/cancel and throws a typed
+ * CancelInvestmentError (with a user-facing message) on failure.
+ */
+export async function cancelInvestment(
+  investmentId: string,
+  options?: { signal?: AbortSignal }
+): Promise<CancelInvestmentResult> {
+  const response = await fetchBackend(
+    `/v1/investments/${encodeURIComponent(investmentId)}/cancel`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      signal: options?.signal,
+    }
+  );
+
+  let body: unknown = undefined;
+  try {
+    body = await response.json();
+  } catch {
+    body = undefined;
+  }
+
+  if (!response.ok) {
+    const code = resolveCancelErrorCode(response.status, body);
+    const serverMessage =
+      body && typeof body === 'object'
+        ? (body as { message?: unknown }).message
+        : undefined;
+    const message =
+      typeof serverMessage === 'string' && serverMessage.length > 0
+        ? serverMessage
+        : CANCEL_ERROR_MESSAGES[code];
+    throw new CancelInvestmentError(code, message, response.status);
+  }
+
+  return (body ?? {}) as CancelInvestmentResult;
+}
+
+export function isCoolingOffExpiredError(error: unknown): boolean {
+  return (
+    error instanceof CancelInvestmentError &&
+    error.code === 'COOLING_OFF_EXPIRED'
+  );
+}
+
+// =============================================================================
+// Issue #1539 — Wallet address validation helpers (autofill protection)
+// =============================================================================
+
+export const WALLET_ADDRESS_MISMATCH_MESSAGE =
+  'The wallet address no longer matches the generated address. Autofill or a password manager may have changed it — please clear the field and re-generate your wallet address before continuing.';
+
+export interface WalletAddressValidationResult {
+  valid: boolean;
+  message?: string;
+}
+
+/**
+ * Compare a submitted wallet address against the value that was generated for
+ * the user. Returns a blocking result with a clear message on mismatch.
+ */
+export function validateWalletAddress(
+  submitted: string | null | undefined,
+  generated: string | null | undefined
+): WalletAddressValidationResult {
+  const submittedValue = (submitted ?? '').trim();
+  const generatedValue = (generated ?? '').trim();
+
+  if (!generatedValue) {
+    return { valid: true };
+  }
+
+  if (submittedValue !== generatedValue) {
+    return { valid: false, message: WALLET_ADDRESS_MISMATCH_MESSAGE };
+  }
+
+  return { valid: true };
+}
+
+/**
+ * True when the field's current value differs from the value captured when the
+ * field was rendered — used to detect autofill/paste tampering on read-only
+ * blockchain address inputs.
+ */
+export function hasWalletAddressChanged(
+  current: string | null | undefined,
+  initial: string | null | undefined
+): boolean {
+  return (current ?? '').trim() !== (initial ?? '').trim();
+}

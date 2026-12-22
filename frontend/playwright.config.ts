@@ -12,7 +12,7 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
   testDir: './tests',
   /* Needs the mock backend — run via playwright.invest.config.ts */
-  testIgnore: ['**/investment-flow.spec.ts'],
+  testIgnore: ['**/investment-flow.spec.ts', '**/cooling-off-cancel.spec.ts'],
   /* Virtualization browser measurements (10,000-row datasets) */
   testMatch: ['**/*.spec.ts', '**/virtualization-measurements.spec.ts'],
   /* Run tests in files in parallel */
@@ -143,6 +143,29 @@ export default defineConfig({
     },
 
     /**
+     * Cooling-off cancellation flow (#1352): runs against the mock backend
+     * with a deterministic clock so the countdown and expiry states are stable.
+     */
+    {
+      name: 'cooling-off-cancel',
+      testMatch: ['**/cooling-off-cancel.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+      },
+    },
+
+    /**
+     * Wallet autofill / password-manager protection (#1539).
+     */
+    {
+      name: 'wallet-autofill',
+      testMatch: ['**/wallet-autofill.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+      },
+    },
+
+    /**
      * Print visual projects (#1528): portrait and landscape page output.
      */
     {
@@ -217,6 +240,29 @@ export default defineConfig({
         // The UA string matches a real iPhone running iOS 15.6.
         userAgent:
           'Mozilla/5.0 (iPhone; CPU iPhone OS 15_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1',
+      },
+    },
+
+    /**
+     * Cooling-off cancellation flow (#1352): runs against the mock backend
+     * with a deterministic clock so the countdown and expiry states are stable.
+     */
+    {
+      name: 'cooling-off-cancel',
+      testMatch: ['**/cooling-off-cancel.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+      },
+    },
+
+    /**
+     * Wallet autofill / password-manager protection (#1539).
+     */
+    {
+      name: 'wallet-autofill',
+      testMatch: ['**/wallet-autofill.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
       },
     },
 
