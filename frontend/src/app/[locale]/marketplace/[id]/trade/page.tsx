@@ -5,6 +5,8 @@ import { getDealById } from '@/lib/api';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import StatusBadge from '@/components/StatusBadge';
 import TradePanel from '@/components/marketplace/TradePanel';
+import FundingLimitPlanner from '@/components/marketplace/FundingLimitPlanner';
+import StellarTransactionPreview from '@/components/marketplace/StellarTransactionPreview';
 
 export async function generateMetadata({
   params,
@@ -71,6 +73,8 @@ export default async function TradePage({ params }: { params: { id: string } }) 
             </div>
           </div>
 
+          <FundingLimitPlanner deal={deal} />
+          <StellarTransactionPreview deal={deal} />
           <TradePanel deal={deal} />
         </div>
       </main>

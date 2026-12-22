@@ -131,6 +131,9 @@ erDiagram
     LetterOfCreditEntity {
         string id PK
     }
+    NotificationDeliveryAudit {
+        string id PK
+    }
     NotificationPreference {
         string id PK
     }
@@ -213,6 +216,9 @@ erDiagram
     Document {
         string id PK
     }
+    PriceNegotiation {
+        string id PK
+    }
     TradeDeal {
         string id PK
     }
@@ -232,10 +238,19 @@ erDiagram
     AutoInvestPlan {
         string id PK
     }
+    InvestmentBalanceSnapshot {
+        string id PK
+    }
     InvestmentEvent {
         string id PK
     }
     Investment {
+        string id PK
+    }
+    InvoiceSequence {
+        string id PK
+    }
+    Invoice {
         string id PK
     }
     LiquiditySnapshot {
@@ -264,6 +279,9 @@ erDiagram
         string id PK
     }
     UnrecognisedPayment {
+        string id PK
+    }
+    WithdrawalSettlementItem {
         string id PK
     }
     %% Domain: COMPLIANCE
@@ -393,8 +411,11 @@ erDiagram
     DealHealthAlert }o--|| TradeDeal : "ManyToOne"
     Document }o--|| TradeDeal : "ManyToOne"
     Document }o--|| User : "ManyToOne"
+    PriceNegotiation }o--|| TradeDeal : "ManyToOne"
+    PriceNegotiation }o--|| User : "ManyToOne"
     TradeDeal }o--|| User : "ManyToOne"
     TradeDeal ||--o{ Document : "OneToMany"
+    TradeDeal ||--o{ PriceNegotiation : "OneToMany"
     TradeDeal ||--o{ Investment : "OneToMany"
     WatchlistItem }o--|| User : "ManyToOne"
     WatchlistItem }o--|| TradeDeal : "ManyToOne"

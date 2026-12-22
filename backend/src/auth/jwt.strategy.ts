@@ -19,6 +19,10 @@ export interface JwtPayload {
   jti?: string;
   /** Id shared by every refresh token in a rotation chain. */
   familyId?: string;
+  /** Unix timestamp when the absolute session lifetime started. */
+  sessionStartedAt?: number;
+  /** Absolute session lifetime policy applied when the token was issued. */
+  sessionLifetimeSeconds?: number;
   iat?: number;
   exp?: number;
 }

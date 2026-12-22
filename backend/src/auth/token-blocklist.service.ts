@@ -4,6 +4,20 @@ import { RedisClientType } from 'redis';
 import { PinoLogger } from 'nestjs-pino';
 
 /**
+ * Redis pub/sub channel used to broadcast JWT revocation events so that
+ * long-lived connections (e.g. WebSocket gateways) can drop affected
+ * sessions immediately instead of waiting for the next periodic check.
+ */
+export const TOKEN_REVOCATION_CHANNEL = 'blocklist:jwt:revoked';
+
+export interface TokenRevocationEvent {
+  token: string;
+  revokedAt: number;
+}
+
+export type TokenRevocationListener = (event: TokenRevocationEvent) => void;
+
+/**
  * Low-level Redis-backed primitives for JWT blocklisting and refresh-token
  * rotation tracking.
  *
@@ -16,6 +30,8 @@ import { PinoLogger } from 'nestjs-pino';
 @Injectable()
 export class TokenBlocklistService implements OnModuleInit, OnModuleDestroy {
   private redisClient: RedisClientType | null = null;
+  private subscriberClient: RedisClientType | null = null;
+  private readonly revocationListeners = new Set<TokenRevocationListener>();
 
   constructor(
     private readonly redisConfig: RedisConfig,
@@ -39,8 +55,102 @@ export class TokenBlocklistService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.revocationListeners.clear();
+    if (this.subscriberClient?.isOpen) {
+      try {
+        await this.subscriberClient.unsubscribe(TOKEN_REVOCATION_CHANNEL);
+      } catch {
+        // ignore unsubscribe errors during shutdown
+      }
+      await this.subscriberClient.quit();
+    }
+    this.subscriberClient = null;
     if (this.redisClient?.isOpen) {
       await this.redisClient.quit();
+    }
+  }
+
+  /**
+   * Subscribes to JWT revocation events. The listener is invoked whenever a
+   * token is blocklisted (on this instance or any other instance sharing the
+   * same Redis). Returns an unsubscribe function.
+   */
+  async subscribeToRevocations(
+    listener: TokenRevocationListener,
+  ): Promise<() => void> {
+    this.revocationListeners.add(listener);
+    await this.ensureSubscriber();
+
+    return () => {
+      this.revocationListeners.delete(listener);
+    };
+  }
+
+  private async ensureSubscriber(): Promise<void> {
+    if (this.subscriberClient?.isOpen) return;
+
+    try {
+      if (!this.subscriberClient) {
+        this.subscriberClient = await this.redisConfig.createClient();
+      }
+      if (!this.subscriberClient) return;
+      if (!this.subscriberClient.isOpen) {
+        await this.subscriberClient.connect();
+      }
+      await this.subscriberClient.subscribe(
+        TOKEN_REVOCATION_CHANNEL,
+        (message: string) => {
+          this.handleRevocationMessage(message);
+        },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        { error: err.message },
+        'Failed to subscribe to JWT revocation channel',
+      );
+    }
+  }
+
+  private handleRevocationMessage(message: string): void {
+    let event: TokenRevocationEvent;
+    try {
+      const parsed = JSON.parse(message);
+      if (!parsed || typeof parsed.token !== 'string') return;
+      event = {
+        token: parsed.token,
+        revokedAt: typeof parsed.revokedAt === 'number' ? parsed.revokedAt : Date.now(),
+      };
+    } catch {
+      return;
+    }
+
+    for (const listener of this.revocationListeners) {
+      try {
+        listener(event);
+      } catch (err: any) {
+        this.logger.warn(
+          { error: err.message },
+          'JWT revocation listener threw an error',
+        );
+      }
+    }
+  }
+
+  private async publishRevocation(token: string): Promise<void> {
+    const connected = await this.ensureConnected();
+    if (!connected || !this.redisClient) return;
+
+    try {
+      const event: TokenRevocationEvent = { token, revokedAt: Date.now() };
+      await this.redisClient.publish(
+        TOKEN_REVOCATION_CHANNEL,
+        JSON.stringify(event),
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        { error: err.message },
+        'Failed to publish JWT revocation event',
+      );
     }
   }
 
@@ -77,7 +187,10 @@ export class TokenBlocklistService implements OnModuleInit, OnModuleDestroy {
         { error: err.message },
         'Failed to blocklist JWT token in Redis',
       );
+      return;
     }
+
+    await this.publishRevocation(token);
   }
 
   /**

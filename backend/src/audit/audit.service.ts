@@ -51,6 +51,19 @@ export interface AuditExportFilters {
   actorId?: string;
 }
 
+export interface RateLimitViolationEvent {
+  userId?: string;
+  endpoint: string;
+  timestamp?: Date | string;
+  role?: string;
+  limit?: number;
+  remaining?: number;
+  resetAt?: Date | string;
+  ipAddress?: string;
+  method?: string;
+  details?: Record<string, any>;
+}
+
 export interface AuditExportManifest {
   exportId: string;
   generatedAt: string;
@@ -261,6 +274,48 @@ export class AuditService {
       roundId,
       details,
     });
+  }
+
+  /**
+   * Record a rate-limit violation in the audit trail, capturing the user,
+   * endpoint and timestamp so abusive traffic can be investigated later.
+   */
+  async logRateLimitViolation(
+    event: RateLimitViolationEvent,
+  ): Promise<SystemAuditLog | null> {
+    const timestamp =
+      event.timestamp instanceof Date
+        ? event.timestamp
+        : event.timestamp
+          ? new Date(event.timestamp)
+          : new Date();
+    const resetAt =
+      event.resetAt instanceof Date
+        ? event.resetAt
+        : event.resetAt
+          ? new Date(event.resetAt)
+          : undefined;
+
+    const entry: Partial<SystemAuditLog> = {
+      action: 'rate_limit.violation',
+      actorId: event.userId,
+      resourceType: 'rate_limit',
+      resourceId: event.endpoint,
+      ipAddress: event.ipAddress,
+      metadata: {
+        userId: event.userId ?? null,
+        endpoint: event.endpoint,
+        timestamp: timestamp.toISOString(),
+        role: event.role ?? null,
+        limit: event.limit ?? null,
+        remaining: event.remaining ?? null,
+        resetAt: resetAt ? resetAt.toISOString() : null,
+        method: event.method ?? null,
+        ...(event.details || {}),
+      },
+    } as Partial<SystemAuditLog>;
+
+    return this.logEvent(entry);
   }
 
   /**

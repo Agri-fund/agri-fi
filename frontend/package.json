@@ -18,7 +18,8 @@
     "test:e2e:invest": "playwright test -c playwright.invest.config.ts",
     "prepare": "husky",
     "storybook": "storybook dev -p 6006",
-    "storybook:build": "storybook build"
+    "storybook:build": "storybook build",
+    "type-check": "tsc --noEmit"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.6.0",

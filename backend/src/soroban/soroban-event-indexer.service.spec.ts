@@ -467,4 +467,147 @@ describe('SorobanEventIndexer', () => {
       );
     });
   });
+
+  describe('Pagination, cursor safety, and gap scanning (#1520)', () => {
+    const contractId =
+      'C1111111111111111111111111111111111111111111111111111111111';
+
+    const statusEvent = (id: string, ledger: number, dealId: string) => ({
+      id,
+      transactionHash: `tx-${id}`,
+      ledger,
+      contractId,
+      type: 'campaign_status_changed',
+      topic: ['farm_campaign.status_changed'],
+      value: { dealId, newStatus: 'funded' },
+    });
+
+    it('processes reordered results in ledger order and tolerates repeated event IDs', async () => {
+      const rpcServer = {
+        getEvents: jest.fn().mockResolvedValue({
+          events: [
+            statusEvent('evt-b', 105, 'deal-b'),
+            statusEvent('evt-a', 102, 'deal-a'),
+            statusEvent('evt-a', 102, 'deal-a'),
+          ],
+          latestLedger: 110,
+        }),
+      };
+      (service as any).rpcServer = rpcServer;
+      (service as any).isRunning = true;
+      (service as any).lastLedger = 101;
+      dealRepo.findOne.mockResolvedValue({ id: 'deal', status: 'funded' });
+
+      await (service as any).pollForEvents();
+
+      expect(dealRepo.update.mock.calls.map((call: any[]) => call[1])).toEqual([
+        { status: 'funded' },
+        { status: 'funded' },
+      ]);
+      expect(
+        dealRepo.update.mock.calls.map((call: any[]) => call[0].id),
+      ).toEqual(['deal-a', 'deal-b']);
+      expect((service as any).lastLedger).toBe(111);
+      expect(service.getStatus().replayMetrics.duplicatesSkipped).toBe(1);
+    });
+
+    it('follows cursor pagination instead of dropping events after the first page', async () => {
+      const firstPage = Array.from({ length: 100 }, (_, i) => ({
+        id: `evt-page-${i}`,
+        transactionHash: `tx-page-${i}`,
+        ledger: 120,
+        contractId: 'CUNKNOWN',
+        type: 'unknown',
+        topic: [],
+        value: {},
+      }));
+      const secondPage = [
+        {
+          id: 'evt-page-100',
+          transactionHash: 'tx-page-100',
+          ledger: 121,
+          contractId: 'CUNKNOWN',
+          type: 'unknown',
+          topic: [],
+          value: {},
+        },
+      ];
+      const rpcServer = {
+        getEvents: jest
+          .fn()
+          .mockResolvedValueOnce({
+            events: firstPage,
+            latestLedger: 125,
+            cursor: 'cursor-1',
+          })
+          .mockResolvedValueOnce({
+            events: secondPage,
+            latestLedger: 125,
+            cursor: 'cursor-2',
+          }),
+      };
+      (service as any).rpcServer = rpcServer;
+      (service as any).isRunning = true;
+      (service as any).lastLedger = 120;
+
+      await (service as any).pollForEvents();
+
+      expect(rpcServer.getEvents).toHaveBeenCalledTimes(2);
+      expect(rpcServer.getEvents.mock.calls[0][0]).toEqual(
+        expect.objectContaining({ startLedger: 120 }),
+      );
+      expect(rpcServer.getEvents.mock.calls[1][0]).toEqual(
+        expect.objectContaining({ cursor: 'cursor-1' }),
+      );
+      expect((service as any).lastLedger).toBe(126);
+      expect(service.getStatus().processedEventsCount).toBe(101);
+    });
+
+    it('holds the cursor when persistence fails and retries the same event', async () => {
+      const event = statusEvent('evt-retry', 205, 'deal-retry');
+      const rpcServer = {
+        getEvents: jest
+          .fn()
+          .mockResolvedValue({ events: [event], latestLedger: 210 }),
+      };
+      (service as any).rpcServer = rpcServer;
+      (service as any).isRunning = true;
+      (service as any).lastLedger = 200;
+      dealRepo.findOne.mockResolvedValue({
+        id: 'deal-retry',
+        status: 'funded',
+      });
+      dealRepo.update.mockRejectedValueOnce(new Error('db down'));
+
+      await (service as any).pollForEvents();
+      expect((service as any).lastLedger).toBe(205);
+      expect(service.getStatus().processedEventsCount).toBe(0);
+
+      dealRepo.update.mockResolvedValue({ affected: 1 });
+      await (service as any).pollForEvents();
+      expect((service as any).lastLedger).toBe(211);
+      expect(service.getStatus().processedEventsCount).toBe(1);
+    });
+
+    it('bounded gap scan detects missing ledger ranges and reports metrics', async () => {
+      const rpcServer = {
+        getEvents: jest
+          .fn()
+          .mockResolvedValueOnce({ events: [], latestLedger: 320 })
+          .mockResolvedValueOnce({
+            events: [{ ledger: 210 }],
+            latestLedger: 320,
+          }),
+      };
+      (service as any).rpcServer = rpcServer;
+
+      const gaps = await service.scanForGapRanges(10, 400, 200, contractId);
+
+      expect(rpcServer.getEvents).toHaveBeenCalledTimes(2);
+      expect(gaps).toEqual([
+        { fromLedger: 10, toLedger: 109 },
+        { fromLedger: 110, toLedger: 209 },
+      ]);
+    });
+  });
 });

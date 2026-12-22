@@ -1,5 +1,10 @@
-allowBuilds:
-  '@apollo/protobufjs': false
-  '@scarf/scarf': false
-  argon2: true
-  bcrypt: true
+packages:
+  - '.'
+
+onlyBuiltDependencies:
+  - argon2
+  - bcrypt
+
+neverBuiltDependencies:
+  - '@apollo/protobufjs'
+  - '@scarf/scarf'

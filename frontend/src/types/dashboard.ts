@@ -79,3 +79,31 @@ export interface DashboardAnalytics {
   mostUsedWidget: WidgetType | null;
   averageSessionTime: number;
 }
+
+// Cooling-off period cancellation types (investor dashboard)
+export type CoolingOffErrorCode = 'COOLING_OFF_EXPIRED';
+
+export interface CoolingOffCancellationState {
+  /** ISO timestamp when the cooling-off window closes */
+  coolingOffExpiresAt: string | null;
+  /** Whether the investment can currently be cancelled */
+  cancellable: boolean;
+  /** Amount that will be returned to the investor on cancellation */
+  refundAmount: number;
+  /** Currency of the refund amount */
+  currency?: string;
+  /** Whether the cooling-off window has already expired */
+  coolingOffExpired?: boolean;
+  /** Error code returned by the backend when cancellation is rejected */
+  errorCode?: CoolingOffErrorCode | null;
+  /** Human-readable error message for display */
+  errorMessage?: string | null;
+}
+
+export interface CancelInvestmentResponse {
+  success: boolean;
+  refundAmount?: number;
+  currency?: string;
+  errorCode?: CoolingOffErrorCode;
+  message?: string;
+}

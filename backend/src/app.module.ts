@@ -32,6 +32,7 @@ import {
   buildThrottlerOptions,
   readRateLimitSettings,
 } from './rate-limit/rate-limit.config';
+import { RateLimitModule } from './rate-limit/rate-limit.module';
 import { SorobanModule } from './soroban/soroban.module';
 import { MetricsModule } from './metrics/metrics.module';
 import { ReferralsModule } from './referrals/referrals.module';
@@ -95,11 +96,12 @@ if (process.env.NODE_ENV !== 'test') {
     CacheModule.register({ ttl: 300_000 }),
     TypeOrmModule.forFeature([TradeDeal, Investment, ShipmentMilestone]),
     ThrottlerModule.forRootAsync({
-      imports: [ConfigModule],
+      imports: [ConfigModule, RateLimitModule],
       inject: [ConfigService],
       useFactory: (config: ConfigService) =>
         buildThrottlerOptions(readRateLimitSettings(config)),
     }),
+    RateLimitModule,
     LoggerModule.forRoot(loggingConfig),
     ConfigModule.forRoot({
       isGlobal: true,
@@ -177,6 +179,8 @@ if (process.env.NODE_ENV !== 'test') {
       provide: APP_GUARD,
       useClass: UserThrottlerGuard,
     },
+    // RateLimitModule provides the Redis-backed throttler storage and the
+    // audit logger used by UserThrottlerGuard to record violations.
   ],
 })
 export class AppModule implements NestModule {

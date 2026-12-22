@@ -1,12 +1,6 @@
 import { DataSource } from 'typeorm';
 import { join } from 'path';
 import * as dotenv from 'dotenv';
-import { PriceAlert } from '../market/entities/price-alert.entity';
-import { Watchlist } from '../watchlist/entities/watchlist.entity';
-import { SanctionsReviewQueueItem } from '../compliance/entities/sanctions-review-queue-item.entity';
-import { SanctionsSlaThreshold } from '../compliance/entities/sanctions-sla-threshold.entity';
-import { ReconciliationToleranceRule } from '../finance/entities/reconciliation-tolerance-rule.entity';
-import { ReconciliationResult } from '../finance/entities/reconciliation-result.entity';
 
 dotenv.config();
 
@@ -56,15 +50,7 @@ const dataSourceConfig: any = {
     master: masterConnection,
     slaves: [slaveConnection],
   },
-  entities: [
-    join(__dirname, '..', '**', '*.entity.{ts,js}'),
-    PriceAlert,
-    Watchlist,
-    SanctionsReviewQueueItem,
-    SanctionsSlaThreshold,
-    ReconciliationToleranceRule,
-    ReconciliationResult,
-  ],
+  entities: [join(__dirname, '..', '**', '*.entity.{ts,js}')],
   migrations: [join(__dirname, 'migrations', '*.{ts,js}')],
   synchronize: false,
   logging: false,

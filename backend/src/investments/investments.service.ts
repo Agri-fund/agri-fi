@@ -13,7 +13,6 @@ import { DataSource, Repository } from 'typeorm';
 import { Investment, InvestmentStatus } from './entities/investment.entity';
 import { RefundAllocation } from './entities/refund-allocation.entity';
 import { RefundAuditEntry } from './entities/refund-audit-entry.entity';
-=======
 import { CreateInvestmentDto } from './dto/create-investment.dto';
 import {
   TradeDeal,
@@ -66,7 +65,245 @@ export interface RefundAllocationResult {
   idempotencyKey: string;
   alreadyApplied: boolean;
 }
-=======
+
+  private coolingOffHours(): number {
+    const configured = this.configService.get<string>(
+      'INVESTMENT_COOLING_OFF_HOURS',
+    );
+    const parsed = configured !== undefined ? Number(configured) : NaN;
+    return Number.isFinite(parsed) && parsed > 0
+      ? parsed
+      : DEFAULT_COOLING_OFF_HOURS;
+  }
+
+  private displayCurrency(): string {
+    const configured = this.configService.get<string>(
+      'INVESTMENT_DISPLAY_CURRENCY',
+    );
+    return (configured ?? 'USD').trim().toUpperCase() || 'USD';
+  }
+
+  /**
+   * Resolves the USD -> display-currency rate. USD is always 1:1; other
+   * currencies are read from configuration so the planner and the UI render
+   * the same conversion consistently.
+   */
+  private async displayCurrencyRate(currency: string): Promise<number> {
+    if (currency === 'USD') return 1;
+    const configured = this.configService.get<string>(
+      `INVESTMENT_FX_RATE_${currency}`,
+    );
+    const parsed = configured !== undefined ? Number(configured) : NaN;
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new UnprocessableEntityException({
+        code: 'UNSUPPORTED_CURRENCY',
+        message: `No exchange rate is configured for currency ${currency}.`,
+      });
+    }
+    return parsed;
+  }
+
+  /**
+   * Evaluates a planned investment against the investor's latest persisted
+   * account state: available funding balance, annual cap remaining, active
+   * cooling-off window and the target deal's capacity. Always re-reads from
+   * the database so repeated submission checks never rely on stale state.
+   */
+  async planFundingLimit(
+    investorId: string,
+    plannedAmountUsd: number,
+    tradeDealId?: string,
+  ): Promise<FundingLimitPlan> {
+    const currency = this.displayCurrency();
+    const exchangeRate = await this.displayCurrencyRate(currency);
+    const evaluatedAt = new Date().toISOString();
+
+    const investor = await this.userRepo.findOne({
+      where: { id: investorId },
+    });
+    if (!investor) {
+      throw new NotFoundException('Investor not found.');
+    }
+
+    const reasons: FundingLimitReason[] = [];
+
+    // Available funding balance: wallet XLM converted to USD, minus the
+    // 2 XLM reserve required to keep the account funded.
+    let availableBalanceUsd = 0;
+    if (investor.walletAddress) {
+      const [walletBalance, xlmUsdRate] = await Promise.all([
+        this.stellarService.getAccountBalance(investor.walletAddress),
+        this.pricesService.getXlmUsdcRate(),
+      ]);
+      const spendableXlm = Math.max(0, Number(walletBalance) - 2);
+      availableBalanceUsd = new BigNumber(spendableXlm)
+        .multipliedBy(xlmUsdRate)
+        .toNumber();
+    }
+
+    if (plannedAmountUsd > availableBalanceUsd) {
+      reasons.push({
+        code: 'INSUFFICIENT_AVAILABLE_BALANCE',
+        message:
+          'Planned amount exceeds the available funding balance after the 2 XLM reserve.',
+        accountStateField: 'wallet.availableBalanceUsd',
+        currentValue: availableBalanceUsd,
+        projectedValue: plannedAmountUsd,
+        maxAllowedUsd: availableBalanceUsd,
+      });
+    }
+
+    // Annual cap remaining for the investor's accreditation tier.
+    let annualCapRemainingUsd: number | null = null;
+    if (this.annualCapService) {
+      const remaining = await this.annualCapService.getRemainingCap(
+        investorId,
+        investor.accreditationTier ?? 'retail',
+      );
+      if (remaining !== null && remaining !== undefined) {
+        annualCapRemainingUsd = Number(remaining);
+        if (plannedAmountUsd > annualCapRemainingUsd) {
+          reasons.push({
+            code: 'ANNUAL_CAP_EXCEEDED',
+            message:
+              'Planned amount exceeds the remaining annual investment cap for your accreditation tier.',
+            accountStateField: 'annualCap.remainingUsd',
+            currentValue: annualCapRemainingUsd,
+            projectedValue: plannedAmountUsd,
+            maxAllowedUsd: annualCapRemainingUsd,
+          });
+        }
+      }
+    }
+
+    // Cooling-off window: a pending investment still inside its cooling-off
+    // period blocks new submissions until it is cancelled or expires.
+    const pendingInvestments = await this.investmentRepo.find({
+      where: { investorId, status: InvestmentStatus.PENDING },
+      order: { createdAt: 'DESC' },
+    });
+    const coolingOffMs = this.coolingOffHours() * 60 * 60 * 1000;
+    const now = Date.now();
+    const activeCoolingOff = pendingInvestments.find(
+      (inv) => new Date(inv.createdAt).getTime() + coolingOffMs > now,
+    );
+    const coolingOffEndsAt = activeCoolingOff
+      ? new Date(
+          new Date(activeCoolingOff.createdAt).getTime() + coolingOffMs,
+        ).toISOString()
+      : null;
+    if (activeCoolingOff) {
+      reasons.push({
+        code: 'COOLING_OFF_ACTIVE',
+        message:
+          'A pending investment is still within its cooling-off window. Cancel it or wait until the window closes before submitting another investment.',
+        accountStateField: 'investments.pendingCoolingOff',
+        currentValue: activeCoolingOff.id,
+        projectedValue: coolingOffEndsAt,
+        maxAllowedUsd: 0,
+      });
+    }
+
+    // Deal-level capacity checks when a target deal is supplied.
+    if (tradeDealId) {
+      const tradeDeal = await this.tradeDealRepo.findOne({
+        where: { id: tradeDealId },
+      });
+      if (!tradeDeal) {
+        throw new NotFoundException('Trade deal not found.');
+      }
+      if (tradeDeal.status !== 'open') {
+        reasons.push({
+          code: 'DEAL_NOT_OPEN',
+          message: 'Only open deals can be invested in.',
+          accountStateField: 'tradeDeal.status',
+          currentValue: tradeDeal.status,
+          projectedValue: 'open',
+          maxAllowedUsd: null,
+        });
+      }
+
+      const confirmedInvestments = await this.investmentRepo.find({
+        where: {
+          tradeDealId,
+          status: InvestmentStatus.CONFIRMED,
+        },
+      });
+      const totalInvested = confirmedInvestments.reduce(
+        (sum, inv) => sum + Number(inv.amountUsd),
+        0,
+      );
+      const remainingDealUsd = Math.max(
+        0,
+        Number(tradeDeal.totalValue) - totalInvested,
+      );
+      if (plannedAmountUsd > remainingDealUsd) {
+        reasons.push({
+          code: 'OVER_FUNDING',
+          message: 'Investment would exceed the total deal value.',
+          accountStateField: 'tradeDeal.remainingUsd',
+          currentValue: remainingDealUsd,
+          projectedValue: plannedAmountUsd,
+          maxAllowedUsd: remainingDealUsd,
+        });
+      }
+
+      const lotResult = validateLotSize(
+        plannedAmountUsd,
+        Number(tradeDeal.minLotSize ?? 1),
+        Number(tradeDeal.lotStep ?? 1),
+      );
+      if (!lotResult.valid) {
+        reasons.push({
+          code: 'LOT_SIZE_INVALID',
+          message: lotResult.message,
+          accountStateField: 'tradeDeal.lotStep',
+          currentValue: Number(tradeDeal.lotStep ?? 1),
+          projectedValue: plannedAmountUsd,
+          maxAllowedUsd: null,
+        });
+      }
+    }
+
+    return {
+      allowed: reasons.length === 0,
+      plannedAmountUsd,
+      currency,
+      convertedAmount: new BigNumber(plannedAmountUsd)
+        .multipliedBy(exchangeRate)
+        .toNumber(),
+      exchangeRate,
+      availableBalanceUsd,
+      availableBalanceConverted: new BigNumber(availableBalanceUsd)
+        .multipliedBy(exchangeRate)
+        .toNumber(),
+      annualCapRemainingUsd,
+      coolingOffActive: Boolean(activeCoolingOff),
+      coolingOffEndsAt,
+      reasons,
+      evaluatedAt,
+    };
+  }
+
+    this.assertTravelRuleCompliance(dto.amountUsd, dto.complianceData);
+
+    // Re-evaluate funding limits against the latest persisted account state
+    // on every submission so repeated checks never act on stale data.
+    const fundingPlan = await this.planFundingLimit(
+      investorId,
+      dto.amountUsd,
+      dto.tradeDealId,
+    );
+    if (!fundingPlan.allowed) {
+      const primary = fundingPlan.reasons[0];
+      throw new UnprocessableEntityException({
+        code: primary.code,
+        message: primary.message,
+        reasons: fundingPlan.reasons,
+      });
+    }
+
+    // Load investor to get their wallet address for the XDR
 
 const STELLAR_TX_HASH_PATTERN = /^[a-f0-9]{64}$/i;
 const TRAVEL_RULE_THRESHOLD_USD = 1000;
@@ -491,7 +728,7 @@ export class InvestmentsService {
     // Update total invested on the trade deal using confirmed investments sum
     const tradeDeal = investment.tradeDeal;
     let becameFunded = false;
-    let previousFundingPercent = this.fundingPercent(
+    const previousFundingPercent = this.fundingPercent(
       Number(tradeDeal.totalInvested ?? 0),
       Number(tradeDeal.totalValue),
     );
@@ -903,7 +1140,6 @@ export class InvestmentsService {
       };
     });
   }
-=======
 
   async reconcileStateFromEvents(investmentId: string): Promise<Investment> {
     if (!this.eventStore)
@@ -979,6 +1215,7 @@ export class InvestmentsService {
       deal.escrowSecretKey ?? undefined,
       deal.tokenSymbol,
       investment.tokenAmount,
+      deal.id,
     );
 
     await this.confirmInvestment(

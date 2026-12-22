@@ -1,6 +1,74 @@
 'use client';
 
 import React from 'react';
+import { describe, it, expect, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { MilestoneTimeline } from './MilestoneTimeline';
+
+vi.mock('date-fns', () => ({
+  format: (date: Date) => date.toISOString(),
+}));
+
+describe('MilestoneTimeline', () => {
+  it('renders the empty state when there are no milestones', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    render(<MilestoneTimeline events={[]} />);
+
+    expect(
+      screen.getByText('No shipment milestones recorded yet')
+    ).toBeInTheDocument();
+    expect(consoleError).not.toHaveBeenCalled();
+
+    consoleError.mockRestore();
+  });
+
+  it('renders the empty state when events is undefined', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    render(<MilestoneTimeline />);
+
+    expect(
+      screen.getByText('No shipment milestones recorded yet')
+    ).toBeInTheDocument();
+    expect(consoleError).not.toHaveBeenCalled();
+
+    consoleError.mockRestore();
+  });
+
+  it('renders the loading spinner when loading is true', () => {
+    const { container } = render(<MilestoneTimeline events={[]} loading />);
+
+    expect(container.querySelector('.animate-spin')).not.toBeNull();
+    expect(
+      screen.queryByText('No shipment milestones recorded yet')
+    ).not.toBeInTheDocument();
+  });
+
+  it('renders recorded milestones alongside pending ones', () => {
+    render(
+      <MilestoneTimeline
+        events={[
+          {
+            id: '1',
+            milestone: 'farm',
+            recordedAt: '2024-01-01T00:00:00.000Z',
+            recordedBy: 'Alice',
+            status: 'completed',
+            verifications: 2,
+            comments: 1,
+          },
+        ]}
+      />
+    );
+
+    expect(screen.getByText('farm')).toBeInTheDocument();
+    expect(screen.getByText('Recorded by Alice')).toBeInTheDocument();
+    expect(screen.getByText('2')).toBeInTheDocument();
+    expect(screen.getByText('Verifications')).toBeInTheDocument();
+    expect(screen.getAllByText('Pending').length).toBeGreaterThan(0);
+  });
+});
 import { format } from 'date-fns';
 
 interface TimelineEvent {
@@ -14,7 +82,7 @@ interface TimelineEvent {
 }
 
 interface MilestoneTimelineProps {
-  events: TimelineEvent[];
+  events?: TimelineEvent[];
   loading?: boolean;
 }
 
@@ -30,7 +98,35 @@ export const MilestoneTimeline: React.FC<MilestoneTimelineProps> = ({
     );
   }
 
+  if (!events || events.length === 0) {
+    return (
+      <div
+        className="milestone-timeline-empty flex flex-col items-center justify-center py-12 text-center"
+        role="status"
+      >
+        <svg
+          className="h-12 w-12 text-gray-300"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          aria-hidden="true"
+        >
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+          />
+        </svg>
+        <p className="mt-4 text-sm text-gray-500">
+          No shipment milestones recorded yet
+        </p>
+      </div>
+    );
+  }
+
   const milestoneOrder = ['farm', 'warehouse', 'port', 'importer'];
+=======
 
   return (
     <div className="milestone-timeline">
@@ -41,7 +137,7 @@ export const MilestoneTimeline: React.FC<MilestoneTimelineProps> = ({
         {/* Timeline events */}
         <div className="space-y-6">
           {milestoneOrder.map((milestone, index) => {
-            const event = events.find((e) => e.milestone === milestone);
+            const event = events.find((e) => e?.milestone === milestone);
 
             return (
               <div key={milestone} className="relative pl-24">
@@ -66,10 +162,12 @@ export const MilestoneTimeline: React.FC<MilestoneTimelineProps> = ({
                       {event ? (
                         <>
                           <p className="text-xs text-gray-500 mt-1">
-                            {format(new Date(event.recordedAt), 'PPpp')}
+                            {event.recordedAt
+                              ? format(new Date(event.recordedAt), 'PPpp')
+                              : 'Recorded'}
                           </p>
                           <p className="text-xs text-gray-400 mt-0.5">
-                            Recorded by {event.recordedBy}
+                            Recorded by {event.recordedBy ?? 'Unknown'}
                           </p>
                         </>
                       ) : (
@@ -111,3 +209,5 @@ export const MilestoneTimeline: React.FC<MilestoneTimelineProps> = ({
     </div>
   );
 };
+
+export default MilestoneTimeline;

@@ -400,6 +400,69 @@ export class InvestmentsController {
     });
   }
 
+  /**
+   * Issue #1536 — Investor funding limit planner.
+   * Validates a planned investment amount against the investor's available
+   * funding balance and cooling-off limits using the latest server state.
+   * Always re-reads state on every call so repeated submission checks never
+   * rely on stale client-side values.
+   */
+  @Get('funding-limit-planner')
+  @ApiOperation({
+    summary: 'Plan an investment against funding and cooling-off limits',
+    description:
+      'Validates a planned amount for a deal against the latest server-side funding balance and cooling-off limits. Returns limit reasons linked to the relevant account state and consistent currency conversion data. Re-reads server state on every call (#1536).',
+  })
+  @ApiQuery({
+    name: 'dealId',
+    required: true,
+    description: 'Trade deal UUID the investor plans to invest in',
+  })
+  @ApiQuery({
+    name: 'plannedAmount',
+    required: true,
+    example: 1000,
+    description: 'Planned investment amount in the requested currency',
+  })
+  @ApiQuery({
+    name: 'currency',
+    required: false,
+    example: 'USD',
+    description: 'Currency of the planned amount (defaults to USD)',
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Planner result with validation status, limit reasons and currency conversion',
+  })
+  @ApiResponse({ status: 400, description: 'Validation error' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({
+    status: 403,
+    description: 'Only investors can access this endpoint',
+  })
+  @ApiResponse({ status: 404, description: 'Trade deal not found' })
+  @UseGuards(KycGuard, RolesGuard)
+  @Roles('investor')
+  async getFundingLimitPlanner(
+    @Request() req: { user: { id: string } },
+    @Query('dealId') dealId: string,
+    @Query('plannedAmount') plannedAmount: string,
+    @Query('currency') currency?: string,
+  ) {
+    const parsedAmount = Number(plannedAmount);
+    if (!dealId || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      throw new ConflictException(
+        'dealId and a positive plannedAmount are required.',
+      );
+    }
+    return this.investmentsService.getFundingLimitPlan(req.user.id, {
+      dealId,
+      plannedAmount: parsedAmount,
+      currency: currency ?? 'USD',
+    });
+  }
+
   @Get('summary')
   @ApiOperation({
     summary: 'Portfolio summary for the authenticated investor',
